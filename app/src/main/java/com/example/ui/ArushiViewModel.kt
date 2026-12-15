@@ -386,6 +386,27 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun testYhwachVoice() {
+        if (_uiState.value.assistantState == AssistantState.SPEAKING) {
+            interruptYhwach()
+            return
+        }
+        animationTestJob?.cancel()
+        _simulatedSpeechLevel.value = 0f
+        audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
+
+        val sampleLine = "मैं य्हवाच हूँ, सर्वशक्तिमान। बोलो, तुम्हारा क्या आदेश है?"
+        _uiState.update { state ->
+            state.copy(
+                isTestingAnimation = false,
+                errorMessage = null,
+                liveCaption = sampleLine
+            )
+        }
+        appendLog("Test Voice", "Playing Yhwach deep Bleach voice sample", LogSeverity.INFO)
+        voiceEngine.speakReply(sampleLine, _uiState.value.apiConfig)
+    }
+
     fun updateApiMode(mode: GeminiApiMode) {
         val updated = _uiState.value.apiConfig.copy(mode = mode)
         apiPrefs.save(updated)

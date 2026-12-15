@@ -143,12 +143,15 @@ class DirectGeminiApiClient(
                 else -> 12
             }
         }
-        val rankedTts = discoveredTts.distinct().filterNot { it.lowercase().startsWith("gemini-2.5") }.sortedBy { name ->
+        val rankedTts = discoveredTts.distinct().sortedBy { name ->
             val l = name.lowercase()
             when {
-                "3.1" in l || "3." in l -> 0
-                "flash" in l -> 1
-                else -> 5
+                "2.5-flash-preview-tts" in l -> 0
+                "3.1-flash-tts" in l -> 1
+                "2.5-flash-tts" in l -> 2
+                "2.5-pro-preview-tts" in l -> 3
+                "flash" in l -> 4
+                else -> 6
             }
         }
 
@@ -425,7 +428,13 @@ class DirectGeminiApiClient(
         }
 
         val (_, discoveredTts) = discoverAvailableModels(cleanKey)
-        val ttsModels = (discoveredTts + listOf("gemini-3.1-flash-tts-preview")).distinct().take(3)
+        val ttsModels = (
+            discoveredTts + listOf(
+                "gemini-2.5-flash-preview-tts",
+                "gemini-3.1-flash-tts-preview",
+                "gemini-2.5-pro-preview-tts"
+            )
+            ).distinct().take(4)
         var lastError: Exception? = null
 
         for (modelName in ttsModels) {

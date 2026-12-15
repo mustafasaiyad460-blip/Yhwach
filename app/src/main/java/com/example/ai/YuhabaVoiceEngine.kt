@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.nio.ByteBuffer
@@ -38,31 +39,35 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.sin
 
 private const val TAG = "YuhabaVoiceEngine"
-private const val YUHABA_STYLE_DIRECTION =
-    "Speak in a deep, resonant, commanding regal male voice at a crisp, natural conversational pace."
-private const val FIREBASE_TTS_TIMEOUT_MS = 4_000L
-private const val DIRECT_TTS_TIMEOUT_MS = 4_800L
-private const val FALLBACK_TTS_PITCH = 0.76f
-private const val FALLBACK_TTS_RATE = 1.02f
 
 /**
- * Bulletproof, audible-first voice synthesizer for Yuhaba (Yhwach):
- * 1. Ensures hardware microphone is released, AudioManager is in MODE_NORMAL, and transient
- *    USAGE_MEDIA audio focus is acquired before playing on the phone loudspeaker.
- * 2. Primary: Gemini TTS (`gemini-3.1-flash-tts-preview` / auto-discovered TTS model) supporting:
- *    - WAV PCM16 & raw PCM16 -> AudioPipelineManager (24kHz AudioTrack + real-time RMS lip-sync)
- *    - Big-endian audio/L16 -> automatic byte-swap to little-endian PCM16
- *    - Compressed audio (MP3/OGG/AAC/M4A) -> native MediaPlayer on loudspeaker
- *    - Session circuit breaker so unavailable Gemini TTS never delays subsequent turns.
- * 3. Rock-Solid Android TextToSpeech Fallback:
- *    - Explicitly sets AudioAttributes(USAGE_MEDIA, CONTENT_TYPE_SPEECH) so voice ALWAYS plays
- *      out of the main loudspeaker (never earpiece/silent stream).
- *    - Filters out un-downloaded voices (`KEY_FEATURE_NOT_INSTALLED`) that silently fail on Android!
- *    - Auto-detects Hindi (Devanagari) vs English, with Devanagari->Hinglish phonetic fallback if
- *      the phone lacks a Hindi TTS language pack, PLUS automatic default-voice retry on TTS error.
+ * Bleach Yhwach (Quincy King) vocal direction for Gemini TTS (Algenib deep gravelly voice).
+ */
+private const val YHWACH_VOICE_DIRECTION =
+    "Speak as Yhwach, the Almighty Quincy King from Bleach: an ultra-deep, bass-heavy, gravelly, calm, commanding regal male voice with resonant presence and clear natural pacing. Read the following text aloud in its exact language without adding extra words:"
+
+private const val FIREBASE_TTS_TIMEOUT_MS = 9_500L
+private const val DIRECT_TTS_TIMEOUT_MS = 11_000L
+private const val TTS_START_WATCHDOG_MS = 1_800L
+
+// Deep Bleach-Yhwach character tuning for on-device Android TextToSpeech fallback
+private const val YHWACH_DEEP_PITCH = 0.62f
+private const val YHWACH_REGAL_RATE = 0.96f
+
+/**
+ * Bulletproof Yhwach (Bleach) Deep Voice Engine:
+ * 1. Primary: Gemini TTS (`Algenib` deep gravelly male voice via `gemini-2.5-flash-preview-tts` /
+ *    `gemini-3.1-flash-tts-preview`) with Yhwach Quincy King style direction, loudness-normalized
+ *    PCM16 playback (with warm bass presence), and MediaPlayer support for compressed streams.
+ * 2. Guaranteed Audible Fallback: Native Android `TextToSpeech` executed on `Dispatchers.Main`
+ *    with `USAGE_MEDIA` loudspeaker routing, deep Yhwach pitch (0.62x) & commanding pace (0.96x),
+ *    strictly verified installed voices (never `KEY_FEATURE_NOT_INSTALLED`), automatic Devanagari->
+ *    Hinglish phonetic fallback whenever Hindi TTS voice pack is absent (eliminating silent English
+ *    TTS reads of Devanagari!), AND a 1.8s start watchdog that auto-retries on default voice.
  */
 class YuhabaVoiceEngine(
     context: Context,
@@ -97,89 +102,122 @@ class YuhabaVoiceEngine(
     private var audioFocusRequest: AudioFocusRequest? = null
     private var activeSpeakJob: Job? = null
     private var fallbackAmplitudeJob: Job? = null
+    private var ttsStartWatchdogJob: Job? = null
 
     @Volatile
-    private var pendingUtteranceText: String? = null
+    private var currentUtteranceId: String? = null
     @Volatile
-    private var pendingUtteranceRetriedDefault: Boolean = false
+    private var pendingRawText: String? = null
+    @Volatile
+    private var retriedWithSystemDefault: Boolean = false
     @Volatile
     private var wordPulseBoost: Float = 0f
 
     init {
-        initAndroidTts()
+        scope.launch(Dispatchers.Main) {
+            initAndroidTtsOnMain(preferGoogleEngine = true)
+        }
     }
 
-    private fun initAndroidTts() {
+    private fun initAndroidTtsOnMain(preferGoogleEngine: Boolean) {
         try {
-            androidTts = TextToSpeech(appContext) { status ->
+            val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ttsReady.set(true)
                     androidTts?.setAudioAttributes(speechAudioAttributes)
+                    attachTtsProgressListener()
                     onLog(
-                        "Device Voice Ready",
-                        "Android TTS initialized (USAGE_MEDIA loudspeaker, pitch=$FALLBACK_TTS_PITCH, rate=$FALLBACK_TTS_RATE)",
+                        "Deep Voice Ready",
+                        "Android TTS active (loudspeaker USAGE_MEDIA, Yhwach pitch=$YHWACH_DEEP_PITCH, rate=$YHWACH_REGAL_RATE)",
                         LogSeverity.AUDIO
                     )
-                    // If a reply arrived while TTS was still binding, speak it immediately!
-                    val queued = pendingUtteranceText
+                    val queued = pendingRawText
                     if (!queued.isNullOrBlank()) {
-                        pendingUtteranceText = null
-                        speakViaAndroidTtsFallback(queued, forceSystemDefaultVoice = false)
+                        scope.launch {
+                            speakViaAndroidTtsFallback(queued, forceSystemDefaultVoice = false)
+                        }
                     }
+                } else if (preferGoogleEngine) {
+                    // Retry with platform default engine if com.google.android.tts isn't present
+                    ttsReady.set(false)
+                    runCatching { androidTts?.shutdown() }
+                    androidTts = null
+                    initAndroidTtsOnMain(preferGoogleEngine = false)
                 } else {
                     ttsReady.set(false)
-                    onLog("TTS Init Error", "Android TextToSpeech init failed with status=$status", LogSeverity.ERROR)
+                    onLog("TTS Init Error", "Android TextToSpeech init failed (status=$status)", LogSeverity.ERROR)
                 }
             }
-            androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    _isFallbackSpeaking.value = true
-                    startFallbackAmplitudeWave()
-                }
 
-                override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                    wordPulseBoost = 0.85f
-                }
-
-                override fun onDone(utteranceId: String?) {
-                    pendingUtteranceText = null
-                    pendingUtteranceRetriedDefault = false
-                    stopFallbackAmplitudeWave()
-                    abandonAudioFocus()
-                    onFallbackUtteranceFinished()
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    handleTtsPlaybackError(-1)
-                }
-
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    handleTtsPlaybackError(errorCode)
-                }
-
-                override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                    stopFallbackAmplitudeWave()
-                    abandonAudioFocus()
-                }
-            })
+            androidTts = if (preferGoogleEngine) {
+                TextToSpeech(appContext, listener, "com.google.android.tts")
+            } else {
+                TextToSpeech(appContext, listener)
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to initialize Android TextToSpeech", e)
+            Log.w(TAG, "Unable to initialize Android TextToSpeech (google=$preferGoogleEngine)", e)
+            if (preferGoogleEngine) {
+                initAndroidTtsOnMain(preferGoogleEngine = false)
+            }
         }
     }
 
+    private fun attachTtsProgressListener() {
+        androidTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                ttsStartWatchdogJob?.cancel()
+                _isFallbackSpeaking.value = true
+                startFallbackAmplitudeWave()
+            }
+
+            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                wordPulseBoost = 0.88f
+            }
+
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId != null && currentUtteranceId != null && utteranceId != currentUtteranceId) {
+                    return
+                }
+                ttsStartWatchdogJob?.cancel()
+                pendingRawText = null
+                retriedWithSystemDefault = false
+                stopFallbackAmplitudeWave()
+                abandonAudioFocus()
+                onFallbackUtteranceFinished()
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onError(utteranceId: String?) {
+                handleTtsPlaybackError(-1)
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                handleTtsPlaybackError(errorCode)
+            }
+
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                ttsStartWatchdogJob?.cancel()
+                stopFallbackAmplitudeWave()
+                abandonAudioFocus()
+            }
+        })
+    }
+
     private fun handleTtsPlaybackError(errorCode: Int) {
+        ttsStartWatchdogJob?.cancel()
         Log.e(TAG, "Android TTS playback error code=$errorCode")
-        onLog("TTS Playback Error", "Android TTS errorCode=$errorCode", LogSeverity.ERROR)
-        val retryText = pendingUtteranceText
-        if (!pendingUtteranceRetriedDefault && !retryText.isNullOrBlank()) {
-            pendingUtteranceRetriedDefault = true
-            onLog("TTS Auto-Retry", "Retrying speech with system default voice", LogSeverity.AUDIO)
-            speakViaAndroidTtsFallback(retryText, forceSystemDefaultVoice = true)
+        onLog("TTS Error", "Android TTS errorCode=$errorCode", LogSeverity.ERROR)
+        val raw = pendingRawText
+        if (!retriedWithSystemDefault && !raw.isNullOrBlank()) {
+            retriedWithSystemDefault = true
+            onLog("TTS Auto-Retry", "Retrying with default loudspeaker voice + Hinglish phonetics", LogSeverity.AUDIO)
+            scope.launch {
+                speakViaAndroidTtsFallback(raw, forceSystemDefaultVoice = true)
+            }
             return
         }
-        pendingUtteranceText = null
-        pendingUtteranceRetriedDefault = false
+        pendingRawText = null
+        retriedWithSystemDefault = false
         stopFallbackAmplitudeWave()
         abandonAudioFocus()
         onFallbackUtteranceFinished()
@@ -188,8 +226,12 @@ class YuhabaVoiceEngine(
     private fun prepareLoudspeakerRouting() {
         val am = audioManager ?: return
         try {
-            // Ensure device is NOT stuck in MODE_IN_COMMUNICATION (which routes audio to earpiece!)
             if (am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
+            @Suppress("DEPRECATION")
+            if (am.isSpeakerphoneOn.not() && !am.isWiredHeadsetOn && !am.isBluetoothA2dpOn) {
+                // Keep normal media loudspeaker routing
                 am.mode = AudioManager.MODE_NORMAL
             }
             val currentVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -240,74 +282,75 @@ class YuhabaVoiceEngine(
     }
 
     /**
-     * Configures Android TTS safely:
-     * - Always enforces USAGE_MEDIA loudspeaker AudioAttributes.
-     * - NEVER assigns an uninstalled (`KEY_FEATURE_NOT_INSTALLED`) or network-only voice!
-     * - Returns true if Hindi (`hi-IN`) is actually installed & supported on this phone.
+     * Configures Android TTS strictly with a GUARANTEED locally-installed deep voice.
+     * Returns true ONLY if an actually installed Hindi (`hi`) voice is active; otherwise returns
+     * false so caller converts Devanagari -> Hinglish phonetics and English TTS speaks it audibly!
      */
-    private fun configureInstalledVoice(preferHindi: Boolean, forceSystemDefaultVoice: Boolean): Boolean {
+    private fun configureInstalledDeepVoice(preferHindi: Boolean, forceSystemDefaultVoice: Boolean): Boolean {
         val tts = androidTts ?: return false
         return try {
             tts.setAudioAttributes(speechAudioAttributes)
-            tts.setPitch(FALLBACK_TTS_PITCH)
-            tts.setSpeechRate(FALLBACK_TTS_RATE)
+            tts.setPitch(YHWACH_DEEP_PITCH)
+            tts.setSpeechRate(YHWACH_REGAL_RATE)
 
             if (forceSystemDefaultVoice) {
-                tts.defaultVoice?.let { tts.voice = it }
-                return !preferHindi
-            }
-
-            val hindiLocale = Locale("hi", "IN")
-            val indianEnglishLocale = Locale("en", "IN")
-
-            val targetLocale: Locale
-            val hindiSupported: Boolean
-            if (preferHindi) {
-                val hiStatus = tts.isLanguageAvailable(hindiLocale)
-                if (hiStatus >= TextToSpeech.LANG_AVAILABLE) {
-                    tts.language = hindiLocale
-                    targetLocale = hindiLocale
-                    hindiSupported = true
-                } else {
-                    // Phone doesn't have Hindi TTS pack installed -> fall back to Indian/US English
-                    val enInStatus = tts.isLanguageAvailable(indianEnglishLocale)
-                    targetLocale = if (enInStatus >= TextToSpeech.LANG_AVAILABLE) indianEnglishLocale else Locale.US
-                    tts.language = targetLocale
-                    hindiSupported = false
+                tts.language = Locale.US
+                tts.defaultVoice?.let { def ->
+                    if (!def.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+                        tts.voice = def
+                    }
                 }
-            } else {
-                val enInStatus = tts.isLanguageAvailable(indianEnglishLocale)
-                targetLocale = if (enInStatus >= TextToSpeech.LANG_AVAILABLE) indianEnglishLocale else Locale.US
-                tts.language = targetLocale
-                hindiSupported = false
+                return false // Force phonetic Latin for Devanagari on default retry so it's NEVER silent!
             }
 
-            // ONLY pick a voice that is actually installed locally (never notInstalled!)
-            val installedVoices = tts.voices.orEmpty().filter { v ->
+            val allInstalled = tts.voices.orEmpty().filter { v ->
                 !v.isNetworkConnectionRequired &&
-                    !v.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) &&
-                    v.locale.language.equals(targetLocale.language, ignoreCase = true)
+                    !v.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
             }
 
-            val preferredMale = installedVoices.firstOrNull { v ->
-                v.name.contains("male", ignoreCase = true) ||
-                    v.name.contains("iol", ignoreCase = true) ||
-                    v.name.contains("iom", ignoreCase = true) ||
-                    v.name.contains("hid", ignoreCase = true) ||
-                    v.name.contains("hie", ignoreCase = true) ||
-                    v.name.contains("rjs", ignoreCase = true) ||
+            if (preferHindi) {
+                val installedHindi = allInstalled.filter { it.locale.language.equals("hi", ignoreCase = true) }
+                if (installedHindi.isNotEmpty()) {
+                    tts.language = Locale("hi", "IN")
+                    val deepHindiMale = installedHindi.firstOrNull { v ->
+                        v.name.contains("hid", ignoreCase = true) ||
+                            v.name.contains("hie", ignoreCase = true) ||
+                            v.name.contains("male", ignoreCase = true) ||
+                            v.name.contains("-m-", ignoreCase = true)
+                    } ?: installedHindi.first()
+                    tts.voice = deepHindiMale
+                    onLog("Deep Hindi Voice", "Selected installed Hindi voice: ${deepHindiMale.name}", LogSeverity.AUDIO)
+                    return true
+                }
+            }
+
+            // Use English (preferring en-IN or en-US deep male installed voice)
+            val enLocale = if (tts.isLanguageAvailable(Locale("en", "IN")) >= TextToSpeech.LANG_AVAILABLE) {
+                Locale("en", "IN")
+            } else {
+                Locale.US
+            }
+            tts.language = enLocale
+
+            val installedEnglish = allInstalled.filter { it.locale.language.equals("en", ignoreCase = true) }
+            val deepEnglishMale = installedEnglish.firstOrNull { v ->
+                v.name.contains("en-us-x-iol", ignoreCase = true) ||
+                    v.name.contains("en-us-x-iom", ignoreCase = true) ||
+                    v.name.contains("en-gb-x-rjs", ignoreCase = true) ||
+                    v.name.contains("en-in-x-end", ignoreCase = true) ||
+                    v.name.contains("en-in-x-ene", ignoreCase = true) ||
+                    v.name.contains("male", ignoreCase = true) ||
                     v.name.contains("-m-", ignoreCase = true)
-            }
+            } ?: installedEnglish.firstOrNull { it.locale.country.equals("IN", ignoreCase = true) }
+                ?: installedEnglish.firstOrNull()
 
-            // Only override tts.voice if we found a guaranteed-installed male voice;
-            // otherwise let Android TTS use its own verified default voice for targetLocale!
-            if (preferredMale != null) {
-                tts.voice = preferredMale
+            if (deepEnglishMale != null) {
+                tts.voice = deepEnglishMale
+                onLog("Deep Voice", "Selected installed voice: ${deepEnglishMale.name}", LogSeverity.AUDIO)
             }
-
-            hindiSupported
+            false
         } catch (e: Exception) {
-            Log.w(TAG, "Could not configure installed TTS voice", e)
+            Log.w(TAG, "Could not configure deep TTS voice", e)
             false
         }
     }
@@ -329,12 +372,15 @@ class YuhabaVoiceEngine(
 
         val circuitOpen = if (useCustomKey) directTtsCircuitOpen.get() else firebaseTtsCircuitOpen.get()
         if (circuitOpen) {
-            speakViaAndroidTtsFallback(cleanText, forceSystemDefaultVoice = false)
+            activeSpeakJob = scope.launch {
+                speakViaAndroidTtsFallback(cleanText, forceSystemDefaultVoice = false)
+            }
             return
         }
 
         activeSpeakJob = scope.launch {
             try {
+                onVoiceSourceChanged("Generating Yhwach Voice ($voiceName)…")
                 val timeoutMs = if (useCustomKey) DIRECT_TTS_TIMEOUT_MS else FIREBASE_TTS_TIMEOUT_MS
                 val result = withTimeout(timeoutMs) {
                     synthesizeViaGeminiTts(cleanText, config, voiceName)
@@ -350,8 +396,8 @@ class YuhabaVoiceEngine(
                     "m4a" in mimeLower || "webm" in mimeLower || "flac" in mimeLower
 
                 if (isCompressedAudio) {
-                    onVoiceSourceChanged("Gemini TTS (${result.modelUsed} • $voiceName)")
-                    onLog("Yuhaba Gemini TTS", "Playing compressed ${result.mimeType} (${result.audioBytes.size / 1024}KB) via MediaPlayer", LogSeverity.AUDIO)
+                    onVoiceSourceChanged("Yhwach Gemini Voice (${result.modelUsed} • $voiceName)")
+                    onLog("Yhwach Gemini TTS", "Playing ${result.mimeType} (${result.audioBytes.size / 1024}KB) via MediaPlayer", LogSeverity.AUDIO)
                     audioPipeline.pauseOutputForExternalSpeech()
                     playCompressedAudioViaMediaPlayer(result.audioBytes, mimeLower)
                     return@launch
@@ -359,33 +405,35 @@ class YuhabaVoiceEngine(
 
                 val parsed = extractPcm16FromBytes(result.audioBytes, result.mimeType)
                 if (parsed != null && parsed.first.isNotEmpty()) {
-                    audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
-                    onVoiceSourceChanged("Gemini TTS (${result.modelUsed} • $voiceName)")
+                    // Normalize loudness & enrich deep bass presence so Yhwach sounds booming on phone speakers!
+                    val boostedPcm = normalizeAndWarmPcm16(parsed.first)
+                    audioPipeline.prepareOutputPipeline(audioPipeline.parseSampleRateFromMime(parsed.second))
+                    onVoiceSourceChanged("Yhwach Deep Voice (${result.modelUsed} • $voiceName)")
                     onLog(
-                        "Yuhaba Gemini TTS",
-                        "Playing ${parsed.first.size / 1024}KB PCM via ${result.modelUsed} ($voiceName, ${parsed.second})",
+                        "Yhwach Gemini TTS",
+                        "Playing ${boostedPcm.size / 1024}KB deep PCM via ${result.modelUsed} ($voiceName)",
                         LogSeverity.AUDIO
                     )
-                    audioPipeline.enqueueAudioChunk(parsed.first, parsed.second)
+                    audioPipeline.enqueueAudioChunk(boostedPcm, parsed.second)
                     return@launch
                 }
 
-                // Unknown/non-PCM WAV container -> fall back to MediaPlayer!
                 audioPipeline.pauseOutputForExternalSpeech()
                 playCompressedAudioViaMediaPlayer(result.audioBytes, mimeLower)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val msg = e.localizedMessage.orEmpty().lowercase()
-                val isPermanentModelMiss = "404" in msg || "400" in msg || "not found" in msg ||
-                    "unsupported" in msg || "no audio" in msg || "403" in msg || "no longer" in msg
+                // Only open circuit breaker on permanent model unavailability (404/400/unsupported), NOT on transient timeouts!
+                val isPermanentModelMiss = "404" in msg || "not found" in msg ||
+                    "unsupported" in msg || "no longer" in msg
                 if (isPermanentModelMiss) {
                     if (useCustomKey) directTtsCircuitOpen.set(true) else firebaseTtsCircuitOpen.set(true)
                 }
-                Log.w(TAG, "Gemini TTS unavailable (${e.localizedMessage}) -> instant Android loudspeaker TTS")
+                Log.w(TAG, "Gemini TTS fallback (${e.localizedMessage}) -> Deep Yhwach Device Voice")
                 onLog(
-                    "Loudspeaker Voice",
-                    "Using instant deep device voice (pitch=$FALLBACK_TTS_PITCH, rate=$FALLBACK_TTS_RATE)",
+                    "Yhwach Deep Fallback",
+                    "Gemini TTS skipped (${e.localizedMessage?.take(60)}) -> Loudspeaker Deep Voice (pitch=$YHWACH_DEEP_PITCH)",
                     LogSeverity.AUDIO
                 )
                 speakViaAndroidTtsFallback(cleanText, forceSystemDefaultVoice = false)
@@ -402,7 +450,7 @@ class YuhabaVoiceEngine(
             "m4a" in mimeLower || "mp4" in mimeLower -> "m4a"
             else -> "bin"
         }
-        val tmpFile = File(appContext.cacheDir, "yuhaba_reply_${System.currentTimeMillis()}.$ext")
+        val tmpFile = File(appContext.cacheDir, "yhwach_voice_${System.currentTimeMillis()}.$ext")
         tmpFile.writeBytes(bytes)
 
         val mp = MediaPlayer().apply {
@@ -456,11 +504,11 @@ class YuhabaVoiceEngine(
                 apiKey = config.customApiKey,
                 text = text,
                 voiceName = voiceName,
-                styleDirection = YUHABA_STYLE_DIRECTION
+                styleDirection = YHWACH_VOICE_DIRECTION
             )
         }
 
-        val prompt = "$YUHABA_STYLE_DIRECTION\n\n$text"
+        val prompt = "$YHWACH_VOICE_DIRECTION\n\n$text"
         val modelName = GeminiApiConfig.FIREBASE_TTS_MODEL
         val ttsModel = Firebase.ai.generativeModel(
             modelName = modelName,
@@ -482,58 +530,104 @@ class YuhabaVoiceEngine(
         throw IllegalStateException("Firebase TTS $modelName returned no audio part.")
     }
 
-    private fun speakViaAndroidTtsFallback(text: String, forceSystemDefaultVoice: Boolean) {
-        // Pause AudioTrack cleanly so Android TextToSpeech owns the loudspeaker with zero conflict
+    private suspend fun speakViaAndroidTtsFallback(rawText: String, forceSystemDefaultVoice: Boolean) {
         audioPipeline.pauseOutputForExternalSpeech()
         prepareLoudspeakerRouting()
 
-        val tts = androidTts
-        if (tts == null || !ttsReady.get()) {
-            // Queue the text so as soon as TTS finishes binding (a few ms), it speaks immediately!
-            pendingUtteranceText = text
-            onVoiceSourceChanged("Initializing Device Voice…")
-            if (tts == null) initAndroidTts()
-            return
-        }
+        withContext(Dispatchers.Main) {
+            val tts = androidTts
+            if (tts == null || !ttsReady.get()) {
+                pendingRawText = rawText
+                onVoiceSourceChanged("Starting Yhwach Deep Voice…")
+                if (tts == null) initAndroidTtsOnMain(preferGoogleEngine = true)
+                return@withContext
+            }
 
-        val hasHindiScript = containsDevanagari(text)
-        val hindiSupported = configureInstalledVoice(
-            preferHindi = hasHindiScript,
-            forceSystemDefaultVoice = forceSystemDefaultVoice
-        )
+            val hasHindiScript = containsDevanagari(rawText)
+            val hindiVoiceInstalled = configureInstalledDeepVoice(
+                preferHindi = hasHindiScript,
+                forceSystemDefaultVoice = forceSystemDefaultVoice
+            )
 
-        // If the reply is in Devanagari Hindi but this phone has NO Hindi TTS voice pack installed,
-        // transliterate Devanagari to Hinglish phonetics so English TTS STILL speaks audibly!
-        val speakableText = if (hasHindiScript && !hindiSupported) {
-            transliterateDevanagariToPhoneticLatin(text).ifBlank { text }
-        } else {
-            text
-        }
-
-        pendingUtteranceText = speakableText
-        val langBadge = when {
-            hasHindiScript && hindiSupported -> "Hindi"
-            hasHindiScript -> "Hinglish"
-            else -> "English"
-        }
-        onVoiceSourceChanged("Loudspeaker Deep Voice ($langBadge • ${FALLBACK_TTS_RATE}x)")
-
-        val params = Bundle().apply {
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-        }
-        val utteranceId = "yuhaba-${UUID.randomUUID()}"
-        val status = tts.speak(speakableText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        if (status != TextToSpeech.SUCCESS) {
-            Log.e(TAG, "tts.speak returned error status=$status")
-            if (!forceSystemDefaultVoice) {
-                speakViaAndroidTtsFallback(speakableText, forceSystemDefaultVoice = true)
+            // CRITICAL: NEVER send Devanagari Unicode to an English voice (causes 100% silence!).
+            val speakableText = if (hasHindiScript && !hindiVoiceInstalled) {
+                transliterateDevanagariToPhoneticLatin(rawText).ifBlank { rawText }
             } else {
-                stopFallbackAmplitudeWave()
-                abandonAudioFocus()
-                onFallbackUtteranceFinished()
+                rawText
+            }
+
+            pendingRawText = rawText
+            val langBadge = when {
+                hasHindiScript && hindiVoiceInstalled -> "Hindi Bass"
+                hasHindiScript -> "Hinglish Bass"
+                else -> "Deep Bass"
+            }
+            onVoiceSourceChanged("Yhwach Device Voice ($langBadge • pitch $YHWACH_DEEP_PITCH)")
+
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            }
+            val utteranceId = "yhwach-${UUID.randomUUID()}"
+            currentUtteranceId = utteranceId
+
+            val status = tts.speak(speakableText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+            if (status != TextToSpeech.SUCCESS) {
+                Log.e(TAG, "tts.speak failed status=$status")
+                handleTtsPlaybackError(status)
+                return@withContext
+            }
+
+            // Watchdog: if OEM TTS silently hangs and never fires onStart() within 1.8s, auto-retry!
+            ttsStartWatchdogJob?.cancel()
+            ttsStartWatchdogJob = scope.launch {
+                delay(TTS_START_WATCHDOG_MS)
+                if (!_isFallbackSpeaking.value && currentUtteranceId == utteranceId) {
+                    Log.w(TAG, "TTS onStart watchdog expired for $utteranceId; triggering auto-retry")
+                    handleTtsPlaybackError(-99)
+                }
             }
         }
+    }
+
+    /**
+     * Peak-normalizes Gemini TTS PCM16 audio to ~88% full-scale with soft bass warmth
+     * so Yhwach's voice sounds commanding and clearly audible on mobile speakers.
+     */
+    private fun normalizeAndWarmPcm16(pcmBytes: ByteArray): ByteArray {
+        val len = pcmBytes.size and 1.inv()
+        if (len < 4) return pcmBytes
+
+        var maxAbs = 1
+        var i = 0
+        while (i < len) {
+            val lo = pcmBytes[i].toInt() and 0xFF
+            val hi = pcmBytes[i + 1].toInt()
+            val sample = (hi shl 8) or lo
+            val a = abs(sample)
+            if (a > maxAbs) maxAbs = a
+            i += 2
+        }
+
+        // Boost up to 2.2x if the source audio is quiet, targeting 88% full scale
+        val targetPeak = 28_800f
+        val gain = (targetPeak / maxAbs.toFloat()).coerceIn(1.0f, 2.2f)
+
+        val out = ByteArray(len)
+        var prevLowPass = 0f
+        i = 0
+        while (i < len) {
+            val lo = pcmBytes[i].toInt() and 0xFF
+            val hi = pcmBytes[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toFloat()
+            // Subtle 1-pole low-pass warmth (~18% deep bass shelf) for resonant Yhwach chest voice
+            prevLowPass = prevLowPass * 0.86f + sample * 0.14f
+            val enriched = (sample + prevLowPass * 0.18f) * gain
+            val clamped = enriched.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            out[i] = (clamped and 0xFF).toByte()
+            out[i + 1] = ((clamped shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
     }
 
     private fun startFallbackAmplitudeWave() {
@@ -541,10 +635,10 @@ class YuhabaVoiceEngine(
         fallbackAmplitudeJob = scope.launch {
             var phase = 0.0
             while (isActive && _isFallbackSpeaking.value) {
-                val baseSyllable = (0.36 + 0.30 * abs(sin(phase * 2.1)) + 0.20 * abs(sin(phase * 4.5))).toFloat()
+                val baseSyllable = (0.38 + 0.30 * abs(sin(phase * 2.0)) + 0.20 * abs(sin(phase * 4.4))).toFloat()
                 val boost = wordPulseBoost
                 wordPulseBoost = (wordPulseBoost * 0.70f).coerceAtLeast(0f)
-                val target = (baseSyllable * 0.74f + boost * 0.44f).coerceIn(0.14f, 0.94f)
+                val target = (baseSyllable * 0.74f + boost * 0.44f).coerceIn(0.16f, 0.94f)
                 _fallbackSpeechLevel.value = (_fallbackSpeechLevel.value * 0.35f + target * 0.65f).coerceIn(0f, 1f)
                 phase += 0.20
                 delay(36L)
@@ -564,8 +658,11 @@ class YuhabaVoiceEngine(
     fun stop() {
         activeSpeakJob?.cancel()
         activeSpeakJob = null
-        pendingUtteranceText = null
-        pendingUtteranceRetriedDefault = false
+        ttsStartWatchdogJob?.cancel()
+        ttsStartWatchdogJob = null
+        currentUtteranceId = null
+        pendingRawText = null
+        retriedWithSystemDefault = false
         releaseMediaPlayer()
         try {
             androidTts?.stop()
@@ -590,12 +687,11 @@ class YuhabaVoiceEngine(
             .replace(Regex("[*_`#~]+"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(500)
+            .take(480)
     }
 
     private fun extractPcm16FromBytes(bytes: ByteArray, mimeType: String): Pair<ByteArray, String>? {
         val mimeLower = mimeType.lowercase()
-        // 1. RIFF WAV container
         if (bytes.size > 44 &&
             bytes[0] == 'R'.code.toByte() &&
             bytes[1] == 'I'.code.toByte() &&
@@ -607,7 +703,7 @@ class YuhabaVoiceEngine(
                 .takeIf { it in 8_000..96_000 } ?: AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ
             val bitsPerSample = ByteBuffer.wrap(bytes, 34, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
             if (audioFormat != 1 || bitsPerSample != 16) {
-                return null // Non-PCM16 WAV -> let MediaPlayer decode it
+                return null
             }
             var pos = 12
             while (pos + 8 <= bytes.size) {
@@ -623,12 +719,10 @@ class YuhabaVoiceEngine(
             return bytes.copyOfRange(44, bytes.size) to "audio/pcm;rate=$sampleRate"
         }
 
-        // 2. Raw PCM16 (little-endian)
         if ("pcm" in mimeLower && "l16" !in mimeLower) {
             return bytes to mimeType
         }
 
-        // 3. RFC 2586 audio/L16 (linear 16-bit big-endian unless codec=pcm specifies LE)
         if ("l16" in mimeLower) {
             val sampleRate = audioPipeline.parseSampleRateFromMime(mimeType)
             return if ("codec=pcm" in mimeLower) {
@@ -648,10 +742,6 @@ class YuhabaVoiceEngine(
         return null
     }
 
-    /**
-     * Lightweight Devanagari -> phonetic Latin transliterator used ONLY when a phone lacks
-     * an installed Hindi TTS voice pack, so Hindi replies are STILL spoken audibly instead of silent!
-     */
     private fun transliterateDevanagariToPhoneticLatin(input: String): String {
         val sb = StringBuilder(input.length * 2)
         val consonants = mapOf(
@@ -680,11 +770,11 @@ class YuhabaVoiceEngine(
                     sb.append(consonants[ch])
                     val next = input.getOrNull(i + 1)
                     if (next == '्') {
-                        i++ // halant suppresses inherent 'a'
+                        i++
                     } else if (next != null && next in matras) {
                         sb.append(matras[next])
                         i++
-                    } else if (next != null && next in consonants || next == 'ं' || next == 'ँ') {
+                    } else if (next != null && (next in consonants || next == 'ं' || next == 'ँ')) {
                         sb.append('a')
                     }
                 }
@@ -693,7 +783,7 @@ class YuhabaVoiceEngine(
                 ch == 'ं' || ch == 'ँ' -> sb.append('n')
                 ch == 'ः' -> sb.append('h')
                 ch == '।' -> sb.append(". ")
-                ch == '़' -> Unit // nukta
+                ch == '़' -> Unit
                 else -> sb.append(ch)
             }
             i++

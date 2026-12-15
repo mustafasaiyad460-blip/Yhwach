@@ -64,6 +64,8 @@
     <string name="cd_toggle_key_visibility">Toggle API key visibility</string>
     <string name="action_test_animation">Test Animation</string>
     <string name="action_testing_animation">Testing (3s)…</string>
+    <string name="action_test_voice">Test Voice</string>
+    <string name="action_speaking_voice">Speaking…</string>
     <string name="cd_dismiss_error">Dismiss error banner</string>
     <string name="chat_thinking">Yhwach is responding…</string>
     <string name="state_thinking">Yhwach is thinking…</string>

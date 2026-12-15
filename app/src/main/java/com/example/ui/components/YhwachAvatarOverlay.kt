@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
@@ -503,6 +504,66 @@ fun TestAnimationButton(
                 maxLines = 1
             )
             if (isTesting) {
+                Icon(
+                    imageVector = Icons.Filled.Stop,
+                    contentDescription = null,
+                    tint = TextWarmWhite.copy(alpha = 0.85f),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun TestVoiceButton(
+    isSpeaking: Boolean,
+    amplitudeFlow: StateFlow<Float>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (isSpeaking) ImperialGoldGlow.copy(alpha = 0.34f) else ObsidianGlassCard.copy(alpha = 0.90f),
+        border = BorderStroke(
+            width = if (isSpeaking) 1.3.dp else 1.dp,
+            color = if (isSpeaking) ImperialGoldBright else ImperialGoldBorder
+        ),
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .testTag("test_voice_button")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (isSpeaking) {
+                GoldenVoiceBars(
+                    isActive = true,
+                    energyFlow = amplitudeFlow,
+                    modifier = Modifier.size(width = 18.dp, height = 14.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = null,
+                    tint = ImperialGoldBright,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = stringResource(
+                    if (isSpeaking) R.string.action_speaking_voice else R.string.action_test_voice
+                ),
+                style = MaterialTheme.typography.labelLarge,
+                color = if (isSpeaking) ImperialGoldBright else TextGoldLight,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+            if (isSpeaking) {
                 Icon(
                     imageVector = Icons.Filled.Stop,
                     contentDescription = null,

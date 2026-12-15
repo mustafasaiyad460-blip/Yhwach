@@ -88,6 +88,7 @@ import com.example.ui.components.AlmightyEyeEmblem
 import com.example.ui.components.MyPersonalityCard
 import com.example.ui.components.QuickActionsCard
 import com.example.ui.components.TestAnimationButton
+import com.example.ui.components.TestVoiceButton
 import com.example.ui.components.YhwachAboutSection
 import com.example.ui.components.YhwachAnimatedPortraitBackdrop
 import com.example.ui.components.YhwachBottomInputBar
@@ -272,11 +273,21 @@ fun ArushiScreen(
                                                 verticalArrangement = Arrangement.Bottom,
                                                 horizontalAlignment = Alignment.CenterHorizontally
                                             ) {
-                                                TestAnimationButton(
-                                                    isTesting = uiState.isTestingAnimation,
-                                                    amplitudeFlow = viewModel.mouthAmplitudeFlow,
-                                                    onClick = viewModel::runOfflineAnimationTest
-                                                )
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    TestVoiceButton(
+                                                        isSpeaking = uiState.assistantState == AssistantState.SPEAKING,
+                                                        amplitudeFlow = viewModel.mouthAmplitudeFlow,
+                                                        onClick = viewModel::testYhwachVoice
+                                                    )
+                                                    TestAnimationButton(
+                                                        isTesting = uiState.isTestingAnimation,
+                                                        amplitudeFlow = viewModel.mouthAmplitudeFlow,
+                                                        onClick = viewModel::runOfflineAnimationTest
+                                                    )
+                                                }
                                                 Spacer(modifier = Modifier.height(8.dp))
                                                 LiveVoiceBanner(
                                                     uiState = uiState,
@@ -390,11 +401,21 @@ fun ArushiScreen(
                                     ) {
                                         Spacer(modifier = Modifier.weight(1f))
 
-                                        TestAnimationButton(
-                                            isTesting = uiState.isTestingAnimation,
-                                            amplitudeFlow = viewModel.mouthAmplitudeFlow,
-                                            onClick = viewModel::runOfflineAnimationTest
-                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TestVoiceButton(
+                                                isSpeaking = uiState.assistantState == AssistantState.SPEAKING,
+                                                amplitudeFlow = viewModel.mouthAmplitudeFlow,
+                                                onClick = viewModel::testYhwachVoice
+                                            )
+                                            TestAnimationButton(
+                                                isTesting = uiState.isTestingAnimation,
+                                                amplitudeFlow = viewModel.mouthAmplitudeFlow,
+                                                onClick = viewModel::runOfflineAnimationTest
+                                            )
+                                        }
 
                                         Spacer(modifier = Modifier.height(8.dp))
 
