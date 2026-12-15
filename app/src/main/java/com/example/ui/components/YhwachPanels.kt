@@ -79,9 +79,6 @@ import com.example.ui.theme.TextGoldLight
 import com.example.ui.theme.TextMutedSilver
 import com.example.ui.theme.TextWarmWhite
 
-/**
- * Left golden-bordered obsidian navigation sidebar matching the Yhwach reference interface.
- */
 @Composable
 fun YhwachSidebarContent(
     uiState: ArushiUiState,
@@ -89,11 +86,7 @@ fun YhwachSidebarContent(
     onToggleVoice: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeEnergy = when (uiState.assistantState) {
-        AssistantState.SPEAKING -> uiState.outputAudioLevel
-        AssistantState.LISTENING -> uiState.micLevel
-        else -> 0f
-    }
+    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
 
     Column(
         modifier = modifier
@@ -114,10 +107,7 @@ fun YhwachSidebarContent(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.fillMaxWidth()
         ) {
-            AlmightyEyeEmblem(
-                pulseIntensity = activeEnergy,
-                modifier = Modifier.size(66.dp)
-            )
+            AlmightyEyeEmblem(pulseIntensity = activeEnergy, modifier = Modifier.size(66.dp))
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = stringResource(R.string.app_name),
@@ -135,56 +125,15 @@ fun YhwachSidebarContent(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            SidebarNavItem(
-                icon = Icons.Outlined.Home,
-                label = stringResource(R.string.nav_home),
-                selected = uiState.currentSection == YhwachSection.HOME,
-                testTag = "nav_home_button",
-                onClick = { onSelectSection(YhwachSection.HOME) }
-            )
-            SidebarNavItem(
-                icon = Icons.Outlined.ChatBubbleOutline,
-                label = stringResource(R.string.nav_chat),
-                selected = uiState.currentSection == YhwachSection.CHAT,
-                testTag = "nav_chat_button",
-                onClick = { onSelectSection(YhwachSection.CHAT) }
-            )
-            SidebarNavItem(
-                icon = Icons.Outlined.CheckBox,
-                label = stringResource(R.string.nav_tasks),
-                selected = uiState.currentSection == YhwachSection.TASKS,
-                testTag = "nav_tasks_button",
-                onClick = { onSelectSection(YhwachSection.TASKS) }
-            )
-            SidebarNavItem(
-                icon = Icons.Outlined.Groups,
-                label = stringResource(R.string.nav_companion),
-                selected = uiState.currentSection == YhwachSection.COMPANION,
-                testTag = "nav_companion_button",
-                onClick = { onSelectSection(YhwachSection.COMPANION) }
-            )
-            SidebarNavItem(
-                icon = Icons.Outlined.Settings,
-                label = stringResource(R.string.nav_settings),
-                selected = uiState.currentSection == YhwachSection.SETTINGS,
-                testTag = "nav_settings_button",
-                onClick = { onSelectSection(YhwachSection.SETTINGS) }
-            )
-            SidebarNavItem(
-                icon = Icons.Outlined.Info,
-                label = stringResource(R.string.nav_about),
-                selected = uiState.currentSection == YhwachSection.ABOUT,
-                testTag = "nav_about_button",
-                onClick = { onSelectSection(YhwachSection.ABOUT) }
-            )
+            SidebarNavItem(Icons.Outlined.Home, stringResource(R.string.nav_home), uiState.currentSection == YhwachSection.HOME, "nav_home_button") { onSelectSection(YhwachSection.HOME) }
+            SidebarNavItem(Icons.Outlined.ChatBubbleOutline, stringResource(R.string.nav_chat), uiState.currentSection == YhwachSection.CHAT, "nav_chat_button") { onSelectSection(YhwachSection.CHAT) }
+            SidebarNavItem(Icons.Outlined.CheckBox, stringResource(R.string.nav_tasks), uiState.currentSection == YhwachSection.TASKS, "nav_tasks_button") { onSelectSection(YhwachSection.TASKS) }
+            SidebarNavItem(Icons.Outlined.Groups, stringResource(R.string.nav_companion), uiState.currentSection == YhwachSection.COMPANION, "nav_companion_button") { onSelectSection(YhwachSection.COMPANION) }
+            SidebarNavItem(Icons.Outlined.Settings, stringResource(R.string.nav_settings), uiState.currentSection == YhwachSection.SETTINGS, "nav_settings_button") { onSelectSection(YhwachSection.SETTINGS) }
+            SidebarNavItem(Icons.Outlined.Info, stringResource(R.string.nav_about), uiState.currentSection == YhwachSection.ABOUT, "nav_about_button") { onSelectSection(YhwachSection.ABOUT) }
         }
 
-        // Bottom Online / Ready to assist status badge
-        OnlineStatusCard(
-            uiState = uiState,
-            onClick = onToggleVoice,
-            modifier = Modifier.fillMaxWidth()
-        )
+        OnlineStatusCard(uiState = uiState, onClick = onToggleVoice, modifier = Modifier.fillMaxWidth())
     }
 }
 
@@ -197,12 +146,7 @@ private fun SidebarNavItem(
     onClick: () -> Unit
 ) {
     val bgBrush = if (selected) {
-        Brush.horizontalGradient(
-            listOf(
-                ImperialGoldGlow.copy(alpha = 0.42f),
-                ImperialGoldMuted.copy(alpha = 0.22f)
-            )
-        )
+        Brush.horizontalGradient(listOf(ImperialGoldGlow.copy(alpha = 0.42f), ImperialGoldMuted.copy(alpha = 0.22f)))
     } else {
         SolidColor(Color.Transparent)
     }
@@ -215,23 +159,15 @@ private fun SidebarNavItem(
             .clip(RoundedCornerShape(14.dp))
             .background(bgBrush)
             .then(
-                if (selected) {
-                    Modifier.border(1.2.dp, ImperialGoldBright.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
-                } else {
-                    Modifier
-                }
+                if (selected) Modifier.border(1.2.dp, ImperialGoldBright.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+                else Modifier
             )
             .clickable(onClick = onClick)
             .minimumInteractiveComponentSize()
             .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag(testTag)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) ImperialGoldBright else TextMutedSilver,
-            modifier = Modifier.size(20.dp)
-        )
+        Icon(icon, contentDescription = null, tint = if (selected) ImperialGoldBright else TextMutedSilver, modifier = Modifier.size(20.dp))
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = label,
@@ -272,11 +208,7 @@ fun OnlineStatusCard(
         AssistantState.ERROR -> "Tap to retry"
     }
 
-    val activeEnergy = if (uiState.assistantState == AssistantState.SPEAKING) {
-        uiState.outputAudioLevel
-    } else {
-        uiState.micLevel
-    }
+    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -295,43 +227,20 @@ fun OnlineStatusCard(
         ) {
             GoldenVoiceBars(
                 energy = activeEnergy,
-                isActive = uiState.isSessionActive,
+                isActive = uiState.isSessionActive || uiState.assistantState == AssistantState.SPEAKING,
                 modifier = Modifier.size(width = 24.dp, height = 22.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                    Text(
-                        text = statusTitle,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = dotColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                    Text(statusTitle, style = MaterialTheme.typography.labelLarge, color = dotColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text(
-                    text = statusSubtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMutedSilver,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Text(statusSubtitle, style = MaterialTheme.typography.labelSmall, color = TextMutedSilver, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
 }
 
-/**
- * Right floating Quick Actions panel matching the Yhwach reference UI.
- */
 @Composable
 fun QuickActionsCard(
     onAskAnything: () -> Unit,
@@ -347,69 +256,22 @@ fun QuickActionsCard(
         border = BorderStroke(1.dp, ImperialGoldBorder),
         modifier = modifier.testTag("quick_actions_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(bottom = 2.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Bolt,
-                    contentDescription = null,
-                    tint = ImperialGoldBright,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = stringResource(R.string.quick_actions_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ImperialGoldBright
-                )
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 2.dp)) {
+                Icon(Icons.Filled.Bolt, contentDescription = null, tint = ImperialGoldBright, modifier = Modifier.size(18.dp))
+                Text(stringResource(R.string.quick_actions_title), style = MaterialTheme.typography.titleMedium, color = ImperialGoldBright)
             }
-
-            QuickActionPill(
-                icon = Icons.Outlined.ChatBubbleOutline,
-                label = stringResource(R.string.quick_ask_anything),
-                testTag = "quick_ask_anything",
-                onClick = onAskAnything
-            )
-            QuickActionPill(
-                icon = Icons.Outlined.TaskAlt,
-                label = stringResource(R.string.quick_set_task),
-                testTag = "quick_set_task",
-                onClick = onSetTask
-            )
-            QuickActionPill(
-                icon = Icons.Outlined.School,
-                label = stringResource(R.string.quick_explain),
-                testTag = "quick_explain",
-                onClick = onExplainSomething
-            )
-            QuickActionPill(
-                icon = Icons.Outlined.Groups,
-                label = stringResource(R.string.quick_summon_companion),
-                testTag = "quick_summon_companion",
-                onClick = onSummonCompanion
-            )
-            QuickActionPill(
-                icon = Icons.Filled.StarOutline,
-                label = stringResource(R.string.quick_just_talk),
-                testTag = "quick_just_talk",
-                onClick = onJustTalk
-            )
+            QuickActionPill(Icons.Outlined.ChatBubbleOutline, stringResource(R.string.quick_ask_anything), "quick_ask_anything", onAskAnything)
+            QuickActionPill(Icons.Outlined.TaskAlt, stringResource(R.string.quick_set_task), "quick_set_task", onSetTask)
+            QuickActionPill(Icons.Outlined.School, stringResource(R.string.quick_explain), "quick_explain", onExplainSomething)
+            QuickActionPill(Icons.Outlined.Groups, stringResource(R.string.quick_summon_companion), "quick_summon_companion", onSummonCompanion)
+            QuickActionPill(Icons.Filled.StarOutline, stringResource(R.string.quick_just_talk), "quick_just_talk", onJustTalk)
         }
     }
 }
 
 @Composable
-private fun QuickActionPill(
-    icon: ImageVector,
-    label: String,
-    testTag: String,
-    onClick: () -> Unit
-) {
+private fun QuickActionPill(icon: ImageVector, label: String, testTag: String, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ObsidianElevated.copy(alpha = 0.85f),
@@ -426,89 +288,41 @@ private fun QuickActionPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = ImperialGoldBright,
-                modifier = Modifier.size(19.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyLarge,
-                color = TextWarmWhite,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Icon(icon, contentDescription = null, tint = ImperialGoldBright, modifier = Modifier.size(19.dp))
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = TextWarmWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-/**
- * Right floating My Personality card matching the Yhwach reference UI.
- */
 @Composable
-fun MyPersonalityCard(
-    modifier: Modifier = Modifier
-) {
+fun MyPersonalityCard(modifier: Modifier = Modifier) {
     val traits = listOf(
         stringResource(R.string.trait_cold_calculative),
         stringResource(R.string.trait_all_knowing),
         stringResource(R.string.trait_dominant_support),
         stringResource(R.string.trait_always_with_you)
     )
-
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = ObsidianGlassCard,
         border = BorderStroke(1.dp, ImperialGoldBorder),
         modifier = modifier.testTag("personality_card")
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.AutoAwesome,
-                    contentDescription = null,
-                    tint = ImperialGoldBright,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = stringResource(R.string.personality_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ImperialGoldBright
-                )
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = ImperialGoldBright, modifier = Modifier.size(18.dp))
+                Text(stringResource(R.string.personality_title), style = MaterialTheme.typography.titleMedium, color = ImperialGoldBright)
             }
-
             traits.forEach { trait ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.CheckCircleOutline,
-                        contentDescription = null,
-                        tint = ImperialGold,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = trait,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextWarmWhite
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.CheckCircleOutline, contentDescription = null, tint = ImperialGold, modifier = Modifier.size(16.dp))
+                    Text(trait, style = MaterialTheme.typography.bodyMedium, color = TextWarmWhite)
                 }
             }
         }
     }
 }
 
-/**
- * Bottom floating golden-bordered input bar + Voice On/Live button matching the reference UI.
- */
 @Composable
 fun YhwachBottomInputBar(
     uiState: ArushiUiState,
@@ -519,44 +333,27 @@ fun YhwachBottomInputBar(
 ) {
     val isVoiceActive = uiState.isSessionActive
     val isConnecting = uiState.assistantState == AssistantState.CONNECTING
-    val activeEnergy = if (uiState.assistantState == AssistantState.SPEAKING) {
-        uiState.outputAudioLevel
-    } else {
-        uiState.micLevel
-    }
+    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
 
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Golden-bordered message pill
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = ObsidianPanel.copy(alpha = 0.92f),
             border = BorderStroke(1.2.dp, ImperialGoldBright.copy(alpha = 0.85f)),
-            modifier = Modifier
-                .weight(1f)
-                .height(54.dp)
+            modifier = Modifier.weight(1f).height(54.dp)
         ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Mic,
-                    contentDescription = null,
-                    tint = ImperialGold.copy(alpha = 0.85f),
-                    modifier = Modifier.size(19.dp)
-                )
+                Icon(Icons.Outlined.Mic, contentDescription = null, tint = ImperialGold.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
 
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart
-                ) {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (uiState.inputDraft.isEmpty()) {
                         Text(
                             text = stringResource(R.string.input_placeholder),
@@ -574,13 +371,10 @@ fun YhwachBottomInputBar(
                         cursorBrush = SolidColor(ImperialGoldBright),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { onSendMessage() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("message_input_field")
+                        modifier = Modifier.fillMaxWidth().testTag("message_input_field")
                     )
                 }
 
-                // Golden send orb
                 Surface(
                     shape = CircleShape,
                     color = ImperialGoldGlow.copy(alpha = 0.35f),
@@ -589,16 +383,10 @@ fun YhwachBottomInputBar(
                     IconButton(
                         onClick = onSendMessage,
                         enabled = uiState.inputDraft.isNotBlank() && !uiState.isSendingText,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .testTag("send_message_button")
+                        modifier = Modifier.size(42.dp).testTag("send_message_button")
                     ) {
                         if (uiState.isSendingText) {
-                            CircularProgressIndicator(
-                                color = ImperialGoldBright,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            CircularProgressIndicator(color = ImperialGoldBright, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         } else {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.Send,
@@ -612,7 +400,6 @@ fun YhwachBottomInputBar(
             }
         }
 
-        // Right Voice On / Voice Live golden capsule button
         val voiceBg = if (isVoiceActive) {
             Brush.verticalGradient(listOf(ImperialGoldGlow.copy(alpha = 0.55f), ObsidianElevated))
         } else {
@@ -637,15 +424,11 @@ fun YhwachBottomInputBar(
                 .testTag("power_mic_button")
         ) {
             if (isConnecting) {
-                CircularProgressIndicator(
-                    color = ImperialGoldBright,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(18.dp)
-                )
+                CircularProgressIndicator(color = ImperialGoldBright, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             } else {
                 GoldenVoiceBars(
                     energy = activeEnergy,
-                    isActive = isVoiceActive,
+                    isActive = isVoiceActive || uiState.assistantState == AssistantState.SPEAKING,
                     modifier = Modifier.size(width = 24.dp, height = 18.dp)
                 )
             }

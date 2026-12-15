@@ -53,7 +53,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "YhwachLiveManager"
-
 private const val FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
@@ -73,7 +72,7 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 private const val YHWACH_SYSTEM_INSTRUCTION = """
-You are Yhwach, The Almighty AI Assistant.
+You are Yhwach (also known as Yuhaba), The Almighty AI Assistant.
 Personality traits:
 - Cold & Calculative: Calm, razor-sharp, composed, analytical, and precise. Never frantic or robotic.
 - All Knowing: Authoritative, deeply insightful, able to explain complex concepts with effortless clarity.
@@ -104,11 +103,6 @@ interface LiveSessionCallbacks {
     fun onLog(stage: String, detail: String, severity: LogSeverity)
 }
 
-/**
- * Unified Gemini Live + Text engine for Yhwach.
- * Defaults to Built-in Firebase AI Logic (zero API key required), and also supports
- * direct Gemini API calls when the user chooses the Custom Gemini API Key option in Settings.
- */
 @OptIn(PublicPreviewAPI::class)
 class ArushiLiveManager(
     private val audioPipeline: AudioPipelineManager,
@@ -141,7 +135,7 @@ class ArushiLiveManager(
             callbacks.onLog(stage, detail, severity)
     }
 
-    private val directClient = DirectGeminiApiClient(
+    val directApiClient = DirectGeminiApiClient(
         audioPipeline = audioPipeline,
         actionHandler = actionHandler,
         callbacks = directCallbacks,
@@ -149,9 +143,14 @@ class ArushiLiveManager(
     )
 
     private fun createFirebaseTextModel(modelName: String): GenerativeModel {
-        val level = if (modelName == FALLBACK_TEXT_MODEL) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+        val safeModel = if (modelName in GeminiApiConfig.TEXT_MODEL_OPTIONS) {
+            modelName
+        } else {
+            GeminiApiConfig.DEFAULT_TEXT_MODEL
+        }
+        val level = if (safeModel == FALLBACK_TEXT_MODEL) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
         return Firebase.ai.generativeModel(
-            modelName = modelName,
+            modelName = safeModel,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
@@ -168,36 +167,28 @@ class ArushiLiveManager(
             listOf(
                 FunctionDeclaration(
                     name = "openWhatsApp",
-                    description = "Opens WhatsApp on the user's Android device. Use for commands like 'Open WhatsApp', 'WhatsApp kholo', or 'WhatsApp chalao'.",
+                    description = "Opens WhatsApp on the user's Android device.",
                     parameters = emptyMap()
                 ),
                 FunctionDeclaration(
                     name = "openApp",
-                    description = "Opens a supported allowlisted Android application by name (e.g. WhatsApp, YouTube, Instagram, Spotify, Google Maps, Chrome, Gmail, Calendar, Clock, Messages, Telegram, Settings, Camera).",
-                    parameters = mapOf(
-                        "appName" to Schema.string("The common name of the application to open, e.g. 'YouTube', 'Instagram', 'Spotify', 'Maps'.")
-                    )
+                    description = "Opens a supported allowlisted Android application by name.",
+                    parameters = mapOf("appName" to Schema.string("The common name of the application to open."))
                 ),
                 FunctionDeclaration(
                     name = "openUrl",
                     description = "Opens a safe HTTPS/HTTP website URL in the device browser.",
-                    parameters = mapOf(
-                        "url" to Schema.string("The website URL to open, preferably starting with https://")
-                    )
+                    parameters = mapOf("url" to Schema.string("The website URL to open."))
                 ),
                 FunctionDeclaration(
                     name = "makeCall",
                     description = "Opens the Android phone dialer pre-filled with the given phone number.",
-                    parameters = mapOf(
-                        "phoneNumber" to Schema.string("The phone number digits (optional leading +) to dial.")
-                    )
+                    parameters = mapOf("phoneNumber" to Schema.string("The phone number digits to dial."))
                 ),
                 FunctionDeclaration(
                     name = "callContact",
-                    description = "Searches the user's Android contacts by name (e.g. Mom, Mummy, Dad, Rahul) and opens the dialer if a unique match is found, or returns matches if ambiguous.",
-                    parameters = mapOf(
-                        "contactName" to Schema.string("The contact's name or nickname spoken by the user.")
-                    )
+                    description = "Searches Android contacts by name and opens the dialer for a unique match.",
+                    parameters = mapOf("contactName" to Schema.string("The contact name spoken by the user."))
                 )
             )
         )
@@ -218,18 +209,17 @@ class ArushiLiveManager(
             }
         )
 
-    suspend fun verifyCustomApiKey(apiKey: String): Result<String> = directClient.testApiKey(apiKey)
+    suspend fun verifyCustomApiKey(apiKey: String): Result<String> = directApiClient.testApiKey(apiKey)
 
     suspend fun startSession(config: GeminiApiConfig) {
         stopSession(notifyDisconnect = false)
         activeMode = config.mode
 
         if (config.mode == GeminiApiMode.CUSTOM_GEMINI_API_KEY) {
-            directClient.startLiveWebSocket(config)
+            directApiClient.startLiveWebSocket(config)
             return
         }
 
-        // Default: Built-in Firebase AI Logic Live Session (no API key required)
         chunksSent.set(0L)
         chunksReceived.set(0L)
 
@@ -241,11 +231,7 @@ class ArushiLiveManager(
 
         val (session, connectedModel) = connectFirebaseWithFallback(config) ?: return
         activeSession = session
-        callbacks.onLog(
-            "Gemini Live Connected",
-            "Firebase AI Logic active on $connectedModel (Voice=${config.voiceName})",
-            LogSeverity.INFO
-        )
+        callbacks.onLog("Gemini Live Connected", "Firebase AI Logic active on $connectedModel (Voice=${config.voiceName})", LogSeverity.INFO)
         callbacks.onModelConnected(connectedModel, "Firebase AI Logic")
 
         startReceiveLoop(session)
@@ -262,18 +248,10 @@ class ArushiLiveManager(
                     )
                     val sentCount = chunksSent.incrementAndGet()
                     callbacks.onAudioChunkSent(sentCount)
-                    if (sentCount == 1L || sentCount % 50L == 0L) {
-                        callbacks.onLog(
-                            "Mic Stream -> Gemini",
-                            "Sent PCM16 chunk #$sentCount (${pcmBytes.size}B @ 16kHz)",
-                            LogSeverity.AUDIO
-                        )
-                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Error sending realtime audio chunk", e)
-                    callbacks.onLog("Audio Send Error", e.localizedMessage ?: "Send failed", LogSeverity.ERROR)
                 }
             }
         }
@@ -286,19 +264,16 @@ class ArushiLiveManager(
 
     suspend fun sendTextToLiveSession(text: String): Boolean {
         if (activeMode == GeminiApiMode.CUSTOM_GEMINI_API_KEY) {
-            return directClient.sendTextOverWebSocket(text)
+            return directApiClient.sendTextOverWebSocket(text)
         }
         val session = activeSession ?: return false
         if (session.isClosed()) return false
         return try {
-            callbacks.onLog("Live Text Input", "Sending message to active Gemini Live session", LogSeverity.INFO)
             session.send(text, turnComplete = true)
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed sending text to Live session", e)
-            callbacks.onLog("Live Text Error", e.localizedMessage ?: "Failed", LogSeverity.ERROR)
             false
         }
     }
@@ -310,16 +285,24 @@ class ArushiLiveManager(
         onDelta: (String) -> Unit
     ): String {
         if (config.mode == GeminiApiMode.CUSTOM_GEMINI_API_KEY) {
-            val reply = directClient.generateTextReply(config, history, userMessage)
+            callbacks.onLog("Chat Request", "Sending message via Custom Gemini API Key (${config.textModel})", LogSeverity.INFO)
+            val reply = directApiClient.generateTextReply(config, history, userMessage)
             if (reply.isNotEmpty()) onDelta(reply)
             return reply
         }
 
-        val chatHistory = history.takeLast(16).map { msg ->
-            content(if (msg.isUser) "user" else "model") { text(msg.text) }
+        val sanitizedHistory = DirectGeminiApiClient.sanitizeAlternatingHistory(history)
+        val chatHistory = sanitizedHistory.map { (role, msgText) ->
+            content(role) { text(msgText) }
         }
         val primary = createFirebaseTextModel(config.textModel)
         val fallback = createFirebaseTextModel(FALLBACK_TEXT_MODEL)
+
+        callbacks.onLog(
+            "Chat Request",
+            "Streaming via Firebase AI Logic (${config.textModel}, historyTurns=${chatHistory.size})",
+            LogSeverity.INFO
+        )
 
         return runTextWithFallback(primary, fallback) { model ->
             val chat = model.startChat(history = chatHistory)
@@ -331,7 +314,14 @@ class ArushiLiveManager(
                     onDelta(buffer.toString())
                 }
             }
-            buffer.toString()
+            val streamed = buffer.toString().trim()
+            if (streamed.isNotEmpty()) {
+                streamed
+            } else {
+                val unary = chat.sendMessage(userMessage).text.orEmpty().trim()
+                if (unary.isNotEmpty()) onDelta(unary)
+                unary
+            }
         }
     }
 
@@ -371,11 +361,6 @@ class ArushiLiveManager(
 
         for ((index, modelName) in candidateModels.withIndex()) {
             try {
-                callbacks.onLog(
-                    "Gemini Live Connect",
-                    "Opening Firebase AI Live session with $modelName (Voice=${config.voiceName})",
-                    LogSeverity.INFO
-                )
                 val model = buildFirebaseLiveModel(modelName, config.voiceName)
                 val session = model.connect()
                 return session to modelName
@@ -383,16 +368,9 @@ class ArushiLiveManager(
                 throw e
             } catch (e: Exception) {
                 lastError = e
-                Log.w(TAG, "Failed connecting to $modelName: ${e.message}", e)
                 val msg = e.message.orEmpty().lowercase()
                 val isAuthOrAppCheckError = "403" in msg || "app check" in msg || "permission" in msg
-                callbacks.onLog(
-                    "Connect Attempt Failed",
-                    "$modelName failed: ${e.localizedMessage ?: e.javaClass.simpleName}",
-                    LogSeverity.ERROR
-                )
                 if (isAuthOrAppCheckError || index == candidateModels.lastIndex) break
-                callbacks.onLog("Model Fallback", "Switching to fallback Live model ${candidateModels[index + 1]}", LogSeverity.INFO)
             }
         }
 
@@ -411,78 +389,47 @@ class ArushiLiveManager(
                 session.receive().collect { message ->
                     when (message) {
                         is LiveServerSetupComplete -> {
-                            callbacks.onLog("Session Setup Complete", "Gemini Live setup acknowledged — Yhwach is listening", LogSeverity.INFO)
+                            callbacks.onLog("Session Setup Complete", "Gemini Live setup acknowledged", LogSeverity.INFO)
                         }
-
                         is LiveServerContent -> {
                             if (message.interrupted) {
-                                callbacks.onLog("Barge-In Interruption", "User spoke — cancelling current playback immediately", LogSeverity.AUDIO)
                                 assistantTranscriptBuilder.clear()
                                 audioPipeline.interruptPlayback()
                             }
-
-                            message.inputTranscription?.text?.let { userChunk ->
-                                if (userChunk.isNotEmpty()) userTranscriptBuilder.append(userChunk)
-                            }
-
-                            message.outputTranscription?.text?.let { transcript ->
-                                if (transcript.isNotEmpty()) {
-                                    assistantTranscriptBuilder.append(transcript)
+                            message.inputTranscription?.text?.let { if (it.isNotEmpty()) userTranscriptBuilder.append(it) }
+                            message.outputTranscription?.text?.let {
+                                if (it.isNotEmpty()) {
+                                    assistantTranscriptBuilder.append(it)
                                     callbacks.onCaptionUpdate(assistantTranscriptBuilder.toString().trim())
                                 }
                             }
-
-                            val parts = message.content?.parts.orEmpty()
-                            for (part in parts) {
+                            for (part in message.content?.parts.orEmpty()) {
                                 when (part) {
                                     is InlineDataPart -> {
-                                        val mime = part.mimeType
-                                        val rawBytes = part.inlineData
-                                        if (mime.startsWith("audio/", ignoreCase = true)) {
-                                            val sampleRate = audioPipeline.parseSampleRateFromMime(mime)
+                                        if (part.mimeType.startsWith("audio/", ignoreCase = true)) {
+                                            val sampleRate = audioPipeline.parseSampleRateFromMime(part.mimeType)
                                             val rxCount = chunksReceived.incrementAndGet()
-                                            callbacks.onAudioChunkReceived(rxCount, mime, sampleRate)
-                                            if (rxCount == 1L || rxCount % 12L == 0L) {
-                                                callbacks.onLog(
-                                                    "Gemini Audio Received",
-                                                    "Chunk #$rxCount: ${rawBytes.size}B, mime=$mime, rate=${sampleRate}Hz -> enqueueing",
-                                                    LogSeverity.AUDIO
-                                                )
-                                            }
-                                            audioPipeline.enqueueAudioChunk(pcmBytes = rawBytes, mimeType = mime)
+                                            callbacks.onAudioChunkReceived(rxCount, part.mimeType, sampleRate)
+                                            audioPipeline.enqueueAudioChunk(part.inlineData, part.mimeType)
                                         }
                                     }
-
-                                    is TextPart -> {
-                                        if (part.text.isNotBlank() && !part.isThought) {
-                                            callbacks.onLog("Gemini Text Part", "Received ${part.text.length} chars", LogSeverity.INFO)
-                                        }
-                                    }
-
+                                    is TextPart -> Unit
                                     else -> Unit
                                 }
                             }
-
                             if (message.turnComplete) {
-                                callbacks.onLog("Turn Complete", "Yhwach finished response turn", LogSeverity.INFO)
-                                val finalUser = userTranscriptBuilder.toString().trim()
-                                val finalAssistant = assistantTranscriptBuilder.toString().trim()
-                                if (finalUser.isNotEmpty() || finalAssistant.isNotEmpty()) {
-                                    callbacks.onTurnTranscriptComplete(finalUser, finalAssistant)
+                                val u = userTranscriptBuilder.toString().trim()
+                                val a = assistantTranscriptBuilder.toString().trim()
+                                if (u.isNotEmpty() || a.isNotEmpty()) {
+                                    callbacks.onTurnTranscriptComplete(u, a)
                                 }
                                 userTranscriptBuilder.clear()
                                 assistantTranscriptBuilder.clear()
                             }
                         }
-
                         is LiveServerToolCall -> handleToolCalls(session, message.functionCalls)
-
-                        is LiveServerToolCallCancellation -> {
-                            callbacks.onLog("Tool Cancelled", "Cancelled: ${message.functionIds.joinToString()}", LogSeverity.TOOL)
-                        }
-
+                        is LiveServerToolCallCancellation -> Unit
                         is LiveServerGoAway -> {
-                            callbacks.onLog("Server GoAway", "Gemini Live requested disconnect (${message.timeLeft})", LogSeverity.INFO)
                             stopSession(notifyDisconnect = true, reason = "Session closed by server. Tap Voice to reconnect.")
                         }
                     }
@@ -490,8 +437,6 @@ class ArushiLiveManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Gemini Live receive loop failed", e)
-                callbacks.onLog("Receive Loop Error", e.localizedMessage ?: e.javaClass.simpleName, LogSeverity.ERROR)
                 stopSession(notifyDisconnect = false)
                 callbacks.onError(e.localizedMessage ?: "Live connection lost. Tap Voice to reconnect.")
             }
@@ -501,62 +446,29 @@ class ArushiLiveManager(
     private suspend fun handleToolCalls(session: LiveSession, calls: List<FunctionCallPart>) {
         if (calls.isEmpty()) return
         val responses = mutableListOf<FunctionResponsePart>()
-
         for (call in calls) {
             val stringArgs = call.args.mapValues { (_, element) ->
                 (element as? JsonPrimitive)?.content ?: element.toString().trim('"')
             }
-            callbacks.onLog(
-                "Tool Call Received",
-                "${call.name}(${stringArgs.entries.joinToString { "${it.key}=${it.value}" }})",
-                LogSeverity.TOOL
-            )
-
             val execution = actionHandler.executeTool(call.name, stringArgs)
             callbacks.onActionFeedback(execution.feedback, execution.requiresContactsPermission)
-            callbacks.onLog("Tool Executed", "${call.name} -> ${execution.feedback.summary}", LogSeverity.TOOL)
-
-            responses += FunctionResponsePart(
-                name = call.name,
-                response = execution.responsePayload,
-                id = call.id
-            )
+            responses += FunctionResponsePart(name = call.name, response = execution.responsePayload, id = call.id)
         }
-
-        try {
-            session.sendFunctionResponse(responses)
-            callbacks.onLog("Tool Response Sent", "Sent ${responses.size} function response(s)", LogSeverity.TOOL)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed sending function response", e)
-            callbacks.onLog("Tool Response Error", e.localizedMessage ?: "Send failed", LogSeverity.ERROR)
-        }
+        runCatching { session.sendFunctionResponse(responses) }
     }
 
     suspend fun stopSession(notifyDisconnect: Boolean = true, reason: String? = null) {
-        directClient.stopLiveWebSocket(notifyDisconnect = false)
+        directApiClient.stopLiveWebSocket(notifyDisconnect = false)
         audioPipeline.stopMicrophoneCapture()
         audioPipeline.interruptPlayback()
-
         receiveJob?.cancel()
         receiveJob = null
-
         val sessionToClose = activeSession
         activeSession = null
         if (sessionToClose != null) {
-            try {
-                sessionToClose.stopReceiving()
-            } catch (_: Exception) {
-            }
-            try {
-                if (!sessionToClose.isClosed()) {
-                    sessionToClose.close()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error closing LiveSession", e)
-            }
-            callbacks.onLog("Gemini Live Disconnected", reason ?: "Session closed cleanly", LogSeverity.INFO)
+            runCatching { sessionToClose.stopReceiving() }
+            runCatching { if (!sessionToClose.isClosed()) sessionToClose.close() }
         }
-
         if (notifyDisconnect) {
             callbacks.onDisconnected(reason)
         }

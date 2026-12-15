@@ -6,18 +6,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -73,13 +65,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -95,10 +84,13 @@ import com.example.model.YhwachSection
 import com.example.ui.components.AlmightyEyeEmblem
 import com.example.ui.components.MyPersonalityCard
 import com.example.ui.components.QuickActionsCard
+import com.example.ui.components.TestAnimationButton
 import com.example.ui.components.YhwachAboutSection
+import com.example.ui.components.YhwachAnimatedPortraitBackdrop
 import com.example.ui.components.YhwachBottomInputBar
 import com.example.ui.components.YhwachChatSection
 import com.example.ui.components.YhwachCompanionSection
+import com.example.ui.components.YhwachErrorBanner
 import com.example.ui.components.YhwachSettingsSection
 import com.example.ui.components.YhwachSidebarContent
 import com.example.ui.components.YhwachTasksSection
@@ -107,8 +99,6 @@ import com.example.ui.theme.ErrorCrimson
 import com.example.ui.theme.ImperialGold
 import com.example.ui.theme.ImperialGoldBorder
 import com.example.ui.theme.ImperialGoldBright
-import com.example.ui.theme.ImperialGoldGlow
-import com.example.ui.theme.ImperialGoldMuted
 import com.example.ui.theme.ListeningGold
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianGlassCard
@@ -166,12 +156,8 @@ fun ArushiScreen(
         }
     }
 
-    val onAskAnything: () -> Unit = {
-        viewModel.selectSection(YhwachSection.CHAT)
-    }
-    val onSetTask: () -> Unit = {
-        viewModel.selectSection(YhwachSection.TASKS)
-    }
+    val onAskAnything: () -> Unit = { viewModel.selectSection(YhwachSection.CHAT) }
+    val onSetTask: () -> Unit = { viewModel.selectSection(YhwachSection.TASKS) }
     val onExplainSomething: () -> Unit = {
         viewModel.sendTypedMessage(
             explicitText = "Explain something fascinating to me in your Almighty style.",
@@ -223,14 +209,12 @@ fun ArushiScreen(
                 .fillMaxSize()
                 .background(ObsidianVoid)
         ) {
-            // Full-bleed Yhwach Hero Portrait Backdrop with reactive imperial golden glow
-            YhwachHeroBackdrop(
+            // Untouched Yhwach Hero Portrait with real-time downward lower-lip & natural eyelash blink overlay
+            YhwachAnimatedPortraitBackdrop(
                 assistantState = uiState.assistantState,
-                audioEnergy = if (uiState.assistantState == AssistantState.SPEAKING) {
-                    uiState.outputAudioLevel
-                } else {
-                    uiState.micLevel
-                }
+                mouthAmplitude = uiState.effectiveMouthAmplitude,
+                micEnergy = uiState.micLevel,
+                blinkPulseCounter = uiState.animationTestBlinkPulse
             )
 
             BoxWithConstraints(
@@ -242,11 +226,8 @@ fun ArushiScreen(
                 val isWideScreen = maxWidth >= 700.dp
 
                 if (isWideScreen) {
-                    // Exact 3-column Yhwach Reference Interface for Tablets / Landscape
                     Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(12.dp),
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         YhwachSidebarContent(
@@ -257,16 +238,16 @@ fun ArushiScreen(
                         )
 
                         Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                            ) {
+                            YhwachErrorBanner(
+                                errorMessage = uiState.errorMessage,
+                                onDismiss = viewModel::dismissError,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                 when (uiState.currentSection) {
                                     YhwachSection.HOME -> {
                                         Row(
@@ -274,13 +255,20 @@ fun ArushiScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.Bottom
                                         ) {
-                                            Box(
+                                            Column(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .fillMaxHeight()
                                                     .padding(end = 12.dp, bottom = 12.dp),
-                                                contentAlignment = Alignment.BottomCenter
+                                                verticalArrangement = Arrangement.Bottom,
+                                                horizontalAlignment = Alignment.CenterHorizontally
                                             ) {
+                                                TestAnimationButton(
+                                                    isTesting = uiState.isTestingAnimation,
+                                                    amplitude = uiState.effectiveMouthAmplitude,
+                                                    onClick = viewModel::runOfflineAnimationTest
+                                                )
+                                                Spacer(modifier = Modifier.height(8.dp))
                                                 LiveVoiceBanner(
                                                     uiState = uiState,
                                                     onRetry = onToggleVoice,
@@ -359,11 +347,8 @@ fun ArushiScreen(
                         }
                     }
                 } else {
-                    // Mobile Portrait Yhwach Interface
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         MobileYhwachTopBar(
@@ -374,11 +359,13 @@ fun ArushiScreen(
 
                         Spacer(modifier = Modifier.height(8.dp))
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                        ) {
+                        YhwachErrorBanner(
+                            errorMessage = uiState.errorMessage,
+                            onDismiss = viewModel::dismissError,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             when (uiState.currentSection) {
                                 YhwachSection.HOME -> {
                                     Column(
@@ -386,8 +373,16 @@ fun ArushiScreen(
                                         verticalArrangement = Arrangement.Bottom,
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
-                                        // Open space at top showcases Yhwach's full portrait clearly!
                                         Spacer(modifier = Modifier.weight(1f))
+
+                                        // Small offline "Test Animation" button directly below the avatar
+                                        TestAnimationButton(
+                                            isTesting = uiState.isTestingAnimation,
+                                            amplitude = uiState.effectiveMouthAmplitude,
+                                            onClick = viewModel::runOfflineAnimationTest
+                                        )
+
+                                        Spacer(modifier = Modifier.height(8.dp))
 
                                         LiveVoiceBanner(
                                             uiState = uiState,
@@ -400,7 +395,6 @@ fun ArushiScreen(
 
                                         Spacer(modifier = Modifier.height(10.dp))
 
-                                        // Horizontal Quick Actions strip matching reference pills
                                         MobileQuickActionsStrip(
                                             onAskAnything = onAskAnything,
                                             onSetTask = onSetTask,
@@ -411,7 +405,6 @@ fun ArushiScreen(
 
                                         Spacer(modifier = Modifier.height(10.dp))
 
-                                        // Compact My Personality golden-bordered card
                                         MobilePersonalityStrip()
                                     }
                                 }
@@ -470,65 +463,6 @@ fun ArushiScreen(
 }
 
 @Composable
-private fun YhwachHeroBackdrop(
-    assistantState: AssistantState,
-    audioEnergy: Float
-) {
-    val infinite = rememberInfiniteTransition(label = "backdropGlow")
-    val ambientShift by infinite.animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.42f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(3200, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ambientShift"
-    )
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        Image(
-            painter = painterResource(id = R.drawable.img_yhwach_portrait),
-            contentDescription = stringResource(R.string.cd_yhwach_portrait),
-            contentScale = ContentScale.Crop,
-            alignment = Alignment.TopCenter,
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // Subtle golden reactive aura overlay when Yhwach is speaking or listening
-        if (assistantState == AssistantState.SPEAKING || assistantState == AssistantState.LISTENING) {
-            val auraAlpha = (ambientShift * 0.45f + audioEnergy * 0.35f).coerceIn(0.08f, 0.48f)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                ImperialGoldGlow.copy(alpha = auraAlpha),
-                                Color.Transparent
-                            )
-                        )
-                    )
-            )
-        }
-
-        // Top & bottom obsidian cinematic vignette so golden UI stays ultra-crisp and readable
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to ObsidianVoid.copy(alpha = 0.72f),
-                        0.22f to Color.Transparent,
-                        0.55f to ObsidianVoid.copy(alpha = 0.18f),
-                        0.82f to ObsidianVoid.copy(alpha = 0.78f),
-                        1.0f to ObsidianVoid.copy(alpha = 0.94f)
-                    )
-                )
-        )
-    }
-}
-
-@Composable
 private fun MobileYhwachTopBar(
     uiState: ArushiUiState,
     onOpenMenu: () -> Unit,
@@ -554,50 +488,28 @@ private fun MobileYhwachTopBar(
         ) {
             IconButton(
                 onClick = onOpenMenu,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("open_menu_button")
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("open_menu_button")
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Menu,
-                    contentDescription = stringResource(R.string.cd_open_menu),
-                    tint = ImperialGoldBright
-                )
+                Icon(Icons.Filled.Menu, contentDescription = stringResource(R.string.cd_open_menu), tint = ImperialGoldBright)
             }
         }
 
-        // Center top branding: Almighty Eye + "Yhwach" + "The Almighty AI Assistant"
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AlmightyEyeEmblem(
-                pulseIntensity = if (uiState.assistantState == AssistantState.SPEAKING) uiState.outputAudioLevel else uiState.micLevel,
+                pulseIntensity = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel),
                 modifier = Modifier.size(38.dp)
             )
             Column(horizontalAlignment = Alignment.Start) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = stringResource(R.string.app_name),
                         style = MaterialTheme.typography.headlineSmall,
                         color = ImperialGoldBright,
                         modifier = Modifier.testTag("top_yhwach_title")
                     )
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(statusColor)
-                    )
+                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(statusColor))
                 }
-                Text(
-                    text = stringResource(R.string.assistant_tagline),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMutedSilver
-                )
+                Text(stringResource(R.string.assistant_tagline), style = MaterialTheme.typography.labelSmall, color = TextMutedSilver)
             }
         }
 
@@ -608,15 +520,9 @@ private fun MobileYhwachTopBar(
         ) {
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("diagnostics_header_button")
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("diagnostics_header_button")
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Settings,
-                    contentDescription = stringResource(R.string.cd_open_diagnostics),
-                    tint = ImperialGoldBright
-                )
+                Icon(Icons.Outlined.Settings, contentDescription = stringResource(R.string.cd_open_diagnostics), tint = ImperialGoldBright)
             }
         }
     }
@@ -630,32 +536,13 @@ private fun MobileQuickActionsStrip(
     onSummonCompanion: () -> Unit,
     onJustTalk: () -> Unit
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            modifier = Modifier.padding(start = 4.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.Bolt,
-                contentDescription = null,
-                tint = ImperialGoldBright,
-                modifier = Modifier.size(16.dp)
-            )
-            Text(
-                text = stringResource(R.string.quick_actions_title),
-                style = MaterialTheme.typography.labelLarge,
-                color = ImperialGoldBright
-            )
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(start = 4.dp)) {
+            Icon(Icons.Filled.Bolt, contentDescription = null, tint = ImperialGoldBright, modifier = Modifier.size(16.dp))
+            Text(stringResource(R.string.quick_actions_title), style = MaterialTheme.typography.labelLarge, color = ImperialGoldBright)
         }
-
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             CompactGoldActionChip(Icons.Outlined.ChatBubbleOutline, stringResource(R.string.quick_ask_anything), "quick_ask_anything", onAskAnything)
@@ -668,12 +555,7 @@ private fun MobileQuickActionsStrip(
 }
 
 @Composable
-private fun CompactGoldActionChip(
-    icon: ImageVector,
-    label: String,
-    testTag: String,
-    onClick: () -> Unit
-) {
+private fun CompactGoldActionChip(icon: ImageVector, label: String, testTag: String, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = ObsidianGlassCard,
@@ -689,18 +571,8 @@ private fun CompactGoldActionChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = ImperialGoldBright,
-                modifier = Modifier.size(17.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = TextWarmWhite,
-                maxLines = 1
-            )
+            Icon(icon, contentDescription = null, tint = ImperialGoldBright, modifier = Modifier.size(17.dp))
+            Text(label, style = MaterialTheme.typography.labelLarge, color = TextWarmWhite, maxLines = 1)
         }
     }
 }
@@ -713,28 +585,15 @@ private fun MobilePersonalityStrip() {
         stringResource(R.string.trait_dominant_support),
         stringResource(R.string.trait_always_with_you)
     )
-
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = ObsidianGlassCard.copy(alpha = 0.84f),
         border = BorderStroke(1.dp, ImperialGoldBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("personality_card")
+        modifier = Modifier.fillMaxWidth().testTag("personality_card")
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = stringResource(R.string.personality_title),
-                style = MaterialTheme.typography.labelLarge,
-                color = ImperialGoldBright
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(R.string.personality_title), style = MaterialTheme.typography.labelLarge, color = ImperialGoldBright)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
                     Text("✓ ${traits[0]}", style = MaterialTheme.typography.labelSmall, color = TextGoldLight, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("✓ ${traits[1]}", style = MaterialTheme.typography.labelSmall, color = TextGoldLight, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -761,10 +620,9 @@ private fun LiveVoiceBanner(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        // Active voice state / caption pill
         val showVoiceStatus = uiState.isSessionActive ||
             uiState.assistantState == AssistantState.CONNECTING ||
-            uiState.assistantState == AssistantState.ERROR ||
+            uiState.assistantState == AssistantState.SPEAKING ||
             uiState.liveCaption.isNotBlank()
 
         AnimatedVisibility(visible = showVoiceStatus, enter = fadeIn(), exit = fadeOut()) {
@@ -798,10 +656,9 @@ private fun LiveVoiceBanner(
                         modifier = Modifier.testTag("assistant_state_text")
                     )
 
-                    val detail = uiState.errorMessage ?: uiState.liveCaption
-                    if (detail.isNotBlank()) {
+                    if (uiState.liveCaption.isNotBlank()) {
                         Text(
-                            text = detail,
+                            text = uiState.liveCaption,
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextWarmWhite,
                             textAlign = TextAlign.Center,
@@ -813,10 +670,7 @@ private fun LiveVoiceBanner(
                     if (uiState.assistantState == AssistantState.SPEAKING) {
                         FilledTonalButton(
                             onClick = onInterrupt,
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = CrimsonCloak,
-                                contentColor = TextWarmWhite
-                            ),
+                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = CrimsonCloak, contentColor = TextWarmWhite),
                             modifier = Modifier.testTag("interrupt_button")
                         ) {
                             Icon(Icons.Filled.StopCircle, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -828,10 +682,7 @@ private fun LiveVoiceBanner(
                     if (uiState.assistantState == AssistantState.ERROR) {
                         Button(
                             onClick = onRetry,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ImperialGold,
-                                contentColor = ObsidianVoid
-                            ),
+                            colors = ButtonDefaults.buttonColors(containerColor = ImperialGold, contentColor = ObsidianVoid),
                             modifier = Modifier.testTag("retry_connection_button")
                         ) {
                             Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -843,7 +694,6 @@ private fun LiveVoiceBanner(
             }
         }
 
-        // Device Action execution feedback pill
         AnimatedVisibility(visible = uiState.actionFeedback != null, enter = fadeIn(), exit = fadeOut()) {
             uiState.actionFeedback?.let { feedback ->
                 val accent = if (feedback.success) OnlineEmerald else ImperialGoldBright
@@ -868,10 +718,7 @@ private fun LiveVoiceBanner(
         AnimatedVisibility(visible = uiState.needsContactsPermission) {
             FilledTonalButton(
                 onClick = onGrantContacts,
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = ObsidianElevated,
-                    contentColor = ImperialGoldBright
-                ),
+                colors = ButtonDefaults.filledTonalButtonColors(containerColor = ObsidianElevated, contentColor = ImperialGoldBright),
                 modifier = Modifier.testTag("grant_contacts_button")
             ) {
                 Icon(Icons.Filled.Call, contentDescription = stringResource(R.string.cd_grant_contacts), modifier = Modifier.size(16.dp))

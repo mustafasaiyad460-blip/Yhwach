@@ -4,16 +4,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 
-private val YhwachDarkColorScheme = darkColorScheme(
+private val YhwachDarkScheme = darkColorScheme(
     primary = ImperialGold,
     onPrimary = ObsidianVoid,
-    primaryContainer = ObsidianElevated,
-    onPrimaryContainer = ImperialGoldBright,
+    primaryContainer = ImperialGoldMuted,
+    onPrimaryContainer = TextWarmWhite,
     secondary = ImperialGoldBright,
     onSecondary = ObsidianVoid,
-    secondaryContainer = ObsidianPanel,
-    onSecondaryContainer = TextWarmWhite,
-    tertiary = CrimsonAccent,
+    tertiary = CrimsonCloak,
     onTertiary = TextWarmWhite,
     background = ObsidianVoid,
     onBackground = TextWarmWhite,
@@ -21,18 +19,15 @@ private val YhwachDarkColorScheme = darkColorScheme(
     onSurface = TextWarmWhite,
     surfaceVariant = ObsidianElevated,
     onSurfaceVariant = TextMutedSilver,
-    surfaceContainerHigh = ObsidianElevated,
+    outline = ImperialGoldBorder,
     error = ErrorCrimson,
-    onError = ObsidianVoid,
-    outline = ImperialGoldBorder
+    onError = TextWarmWhite
 )
 
 @Composable
-fun YhwachTheme(
-    content: @Composable () -> Unit
-) {
+fun YhwachTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = YhwachDarkColorScheme,
+        colorScheme = YhwachDarkScheme,
         typography = YhwachTypography,
         content = content
     )

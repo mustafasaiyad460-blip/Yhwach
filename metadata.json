@@ -1,6 +1,6 @@
 {
   "name": "Yhwach",
-  "description": "Yhwach — The Almighty AI Assistant. Real-time voice-to-voice and chat AI companion powered by Gemini Live with multi-language support, quick actions, task management, and safe Android device actions.",
+  "description": "Yhwach — The Almighty AI Assistant powered by real-time Gemini Live voice, deep Yuhaba TTS, multi-language chat, and safe Android device actions.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

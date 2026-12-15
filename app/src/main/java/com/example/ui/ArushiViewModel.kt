@@ -8,6 +8,7 @@ import com.example.actions.AndroidDeviceActionHandler
 import com.example.ai.ArushiLiveManager
 import com.example.ai.GeminiApiPreferences
 import com.example.ai.LiveSessionCallbacks
+import com.example.ai.YuhabaVoiceEngine
 import com.example.audio.AudioPipelineManager
 import com.example.model.ApiKeyTestState
 import com.example.model.ArushiUiState
@@ -28,14 +29,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
 
 private const val TAG = "YhwachViewModel"
 private const val MAX_LOG_ENTRIES = 120
+private const val ANIMATION_TEST_DURATION_MS = 3_000L
 
 class ArushiViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -51,7 +57,8 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             apiConfig = initialApiConfig,
             telemetry = com.example.model.AudioTelemetry(
                 activeModel = initialApiConfig.liveModel,
-                activeProvider = providerDisplayName(initialApiConfig.mode)
+                activeProvider = providerDisplayName(initialApiConfig.mode),
+                activeVoiceSource = "Gemini TTS (${initialApiConfig.voiceName})"
             )
         )
     )
@@ -67,6 +74,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     private var textJob: Job? = null
     private var keyTestJob: Job? = null
     private var feedbackDismissJob: Job? = null
+    private var animationTestJob: Job? = null
 
     private val liveCallbacks = object : LiveSessionCallbacks {
         override fun onModelConnected(modelName: String, providerLabel: String) {
@@ -184,6 +192,18 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         callbacks = liveCallbacks
     )
 
+    private val voiceEngine = YuhabaVoiceEngine(
+        context = application.applicationContext,
+        audioPipeline = audioPipeline,
+        directClient = liveManager.directApiClient,
+        onLog = { stage, detail, severity -> appendLog(stage, detail, severity) },
+        onVoiceSourceChanged = { source ->
+            _uiState.update { state ->
+                state.copy(telemetry = state.telemetry.copy(activeVoiceSource = source))
+            }
+        }
+    )
+
     init {
         observeAudioStreams()
     }
@@ -204,9 +224,10 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { state ->
                     val nextAssistantState = when {
                         state.isSpeakerTesting -> state.assistantState
-                        !state.isSessionActive -> state.assistantState
                         playing -> AssistantState.SPEAKING
-                        state.assistantState == AssistantState.SPEAKING -> AssistantState.LISTENING
+                        state.isTtsSpeaking -> AssistantState.SPEAKING
+                        state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.LISTENING
+                        !state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.IDLE
                         else -> state.assistantState
                     }
                     state.copy(
@@ -214,6 +235,24 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                         isSpeakerTesting = if (!playing) false else state.isSpeakerTesting
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isFallbackSpeaking.collect { speaking ->
+                _uiState.update { state ->
+                    val nextState = when {
+                        speaking -> AssistantState.SPEAKING
+                        state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.LISTENING
+                        !state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.IDLE
+                        else -> state.assistantState
+                    }
+                    state.copy(isTtsSpeaking = speaking, assistantState = nextState)
+                }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.fallbackSpeechLevel.collect { level ->
+                _uiState.update { it.copy(ttsSpeechLevel = level) }
             }
         }
         viewModelScope.launch {
@@ -240,16 +279,79 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(inputDraft = text) }
     }
 
-    // --- Gemini API Options Management ---
+    fun dismissError() {
+        _uiState.update { state ->
+            state.copy(
+                errorMessage = null,
+                assistantState = if (state.assistantState == AssistantState.ERROR) {
+                    if (state.isSessionActive) AssistantState.LISTENING else AssistantState.IDLE
+                } else {
+                    state.assistantState
+                }
+            )
+        }
+    }
+
+    fun runOfflineAnimationTest() {
+        if (_uiState.value.isTestingAnimation) {
+            animationTestJob?.cancel()
+            _uiState.update { it.copy(isTestingAnimation = false, simulatedSpeechLevel = 0f) }
+            return
+        }
+
+        audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
+
+        animationTestJob?.cancel()
+        animationTestJob = viewModelScope.launch {
+            appendLog("Test Animation", "Running 3-second offline speech amplitude & eyelash blink simulation", LogSeverity.INFO)
+            _uiState.update { state ->
+                state.copy(
+                    isTestingAnimation = true,
+                    animationTestBlinkPulse = state.animationTestBlinkPulse + 1
+                )
+            }
+            try {
+                val startMs = System.currentTimeMillis()
+                var secondBlinkTriggered = false
+                while (isActive) {
+                    val elapsed = System.currentTimeMillis() - startMs
+                    if (elapsed >= ANIMATION_TEST_DURATION_MS) break
+
+                    if (!secondBlinkTriggered && elapsed >= 1_750L) {
+                        secondBlinkTriggered = true
+                        _uiState.update { it.copy(animationTestBlinkPulse = it.animationTestBlinkPulse + 1) }
+                    }
+
+                    val t = elapsed / 1000.0
+                    val pauseEnvelope = if (t in 1.35..1.62) 0.12 else 1.0
+                    val fadeEnvelope = when {
+                        t < 0.15 -> t / 0.15
+                        t > 2.75 -> ((3.0 - t) / 0.25).coerceAtLeast(0.0)
+                        else -> 1.0
+                    }
+                    val syllableWave =
+                        0.45 * abs(sin(2.0 * PI * 2.1 * t)) +
+                        0.35 * abs(sin(2.0 * PI * 4.7 * t + 0.6)) +
+                        0.20 * abs(sin(2.0 * PI * 7.3 * t + 1.4))
+                    val amplitude = (syllableWave * pauseEnvelope * fadeEnvelope).toFloat().coerceIn(0f, 1f)
+
+                    _uiState.update { it.copy(simulatedSpeechLevel = amplitude) }
+                    delay(20L)
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingAnimation = false, simulatedSpeechLevel = 0f) }
+            }
+        }
+    }
 
     fun updateApiMode(mode: GeminiApiMode) {
         val updated = _uiState.value.apiConfig.copy(mode = mode)
         apiPrefs.save(updated)
-        appendLog("Gemini API Option", "Switched mode to ${providerDisplayName(mode)}", LogSeverity.INFO)
         _uiState.update { state ->
             state.copy(
                 apiConfig = updated,
                 apiKeyTestState = ApiKeyTestState.Idle,
+                errorMessage = null,
                 telemetry = state.telemetry.copy(activeProvider = providerDisplayName(mode))
             )
         }
@@ -262,10 +364,10 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             mode = if (cleanKey.isNotEmpty()) GeminiApiMode.CUSTOM_GEMINI_API_KEY else GeminiApiMode.FIREBASE_AI_BUILTIN
         )
         apiPrefs.save(updated)
-        appendLog("Gemini API Option", "Saved custom Gemini API key locally (length=${cleanKey.length})", LogSeverity.INFO)
         _uiState.update { state ->
             state.copy(
                 apiConfig = updated,
+                errorMessage = null,
                 apiKeyTestState = if (cleanKey.isNotEmpty()) {
                     ApiKeyTestState.Success("Custom Gemini API key saved on device.")
                 } else {
@@ -278,15 +380,12 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearCustomApiKey() {
         apiPrefs.clearCustomKey()
-        val updated = _uiState.value.apiConfig.copy(
-            customApiKey = "",
-            mode = GeminiApiMode.FIREBASE_AI_BUILTIN
-        )
-        appendLog("Gemini API Option", "Cleared custom key; reverted to Built-in Firebase AI", LogSeverity.INFO)
+        val updated = _uiState.value.apiConfig.copy(customApiKey = "", mode = GeminiApiMode.FIREBASE_AI_BUILTIN)
         _uiState.update { state ->
             state.copy(
                 apiConfig = updated,
                 apiKeyTestState = ApiKeyTestState.Idle,
+                errorMessage = null,
                 telemetry = state.telemetry.copy(activeProvider = providerDisplayName(updated.mode))
             )
         }
@@ -295,27 +394,23 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     fun selectLiveModel(model: String) {
         val updated = _uiState.value.apiConfig.copy(liveModel = model)
         apiPrefs.save(updated)
-        appendLog("Gemini API Option", "Live Voice model set to $model", LogSeverity.INFO)
         _uiState.update { state ->
-            state.copy(
-                apiConfig = updated,
-                telemetry = state.telemetry.copy(activeModel = model)
-            )
+            state.copy(apiConfig = updated, telemetry = state.telemetry.copy(activeModel = model))
         }
     }
 
     fun selectTextModel(model: String) {
         val updated = _uiState.value.apiConfig.copy(textModel = model)
         apiPrefs.save(updated)
-        appendLog("Gemini API Option", "Text Chat model set to $model", LogSeverity.INFO)
         _uiState.update { it.copy(apiConfig = updated) }
     }
 
     fun selectVoiceName(voice: String) {
         val updated = _uiState.value.apiConfig.copy(voiceName = voice)
         apiPrefs.save(updated)
-        appendLog("Gemini API Option", "Voice persona set to $voice", LogSeverity.INFO)
-        _uiState.update { it.copy(apiConfig = updated) }
+        _uiState.update { state ->
+            state.copy(apiConfig = updated, telemetry = state.telemetry.copy(activeVoiceSource = "Gemini TTS ($voice)"))
+        }
     }
 
     fun testCustomApiKey(candidateKey: String) {
@@ -325,24 +420,19 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         keyTestJob = viewModelScope.launch {
             val result = liveManager.verifyCustomApiKey(keyToTest)
             result.fold(
-                onSuccess = { msg ->
-                    appendLog("Gemini API Test", msg, LogSeverity.INFO)
-                    _uiState.update { it.copy(apiKeyTestState = ApiKeyTestState.Success(msg)) }
-                },
-                onFailure = { err ->
-                    val errMsg = err.localizedMessage ?: "Verification failed"
-                    appendLog("Gemini API Test", errMsg, LogSeverity.ERROR)
-                    _uiState.update { it.copy(apiKeyTestState = ApiKeyTestState.Failure(errMsg)) }
-                }
+                onSuccess = { msg -> _uiState.update { it.copy(apiKeyTestState = ApiKeyTestState.Success(msg)) } },
+                onFailure = { err -> _uiState.update { it.copy(apiKeyTestState = ApiKeyTestState.Failure(err.localizedMessage ?: "Verification failed")) } }
             )
         }
     }
 
-    // --- Chat & Tasks ---
-
     fun sendTypedMessage(explicitText: String? = null, openChatAfterSend: Boolean = false) {
         val text = (explicitText ?: _uiState.value.inputDraft).trim()
         if (text.isEmpty() || _uiState.value.isSendingText) return
+
+        // Prime native audio output graph immediately on user click
+        audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
+        voiceEngine.stop()
 
         val now = chatTimeFormat.format(Date())
         val userMsg = ChatMessage(
@@ -399,20 +489,60 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 )
                 if (finalReply.isBlank()) {
-                    _uiState.update { it.copy(errorMessage = "Yhwach returned an empty response.") }
+                    _uiState.update { it.copy(errorMessage = "Gemini returned an empty response. Please try again.") }
+                } else {
+                    _uiState.update { state ->
+                        val existingIndex = state.messages.indexOfFirst { it.id == replyId }
+                        val updatedList = if (existingIndex >= 0) {
+                            state.messages.toMutableList().apply {
+                                this[existingIndex] = this[existingIndex].copy(text = finalReply)
+                            }
+                        } else {
+                            state.messages + ChatMessage(
+                                id = replyId,
+                                isUser = false,
+                                text = finalReply,
+                                isVoice = false,
+                                timestampLabel = chatTimeFormat.format(Date())
+                            )
+                        }
+                        state.copy(messages = updatedList, liveCaption = finalReply, errorMessage = null)
+                    }
+                    // Speak reply asynchronously via Yuhaba's deep Algenib voice (with deep Android TTS fallback)
+                    voiceEngine.speakReply(finalReply, configSnapshot)
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Text generation timed out", e)
-                _uiState.update { it.copy(errorMessage = "Request timed out. Please try again.") }
+                appendLog("Chat Timeout", "Gemini request timed out", LogSeverity.ERROR)
+                _uiState.update { it.copy(errorMessage = "Gemini API request timed out. Check your internet connection and try again.") }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Text generation failed", e)
-                appendLog("Chat Error", e.localizedMessage ?: "Failed", LogSeverity.ERROR)
-                _uiState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to reach Yhwach.") }
+                val friendlyError = formatFriendlyApiError(e, configSnapshot)
+                appendLog("Chat Error", friendlyError, LogSeverity.ERROR)
+                _uiState.update { it.copy(errorMessage = friendlyError) }
             } finally {
                 _uiState.update { it.copy(isSendingText = false) }
             }
+        }
+    }
+
+    private fun formatFriendlyApiError(e: Exception, config: GeminiApiConfig): String {
+        val raw = e.localizedMessage?.trim().orEmpty()
+        return when {
+            raw.contains("Unable to resolve host", ignoreCase = true) ||
+                raw.contains("UnknownHostException", ignoreCase = true) ||
+                raw.contains("Failed to connect", ignoreCase = true) ->
+                "Network error: Unable to reach Gemini servers. Check your internet connection."
+            raw.contains("403", ignoreCase = true) || raw.contains("App Check", ignoreCase = true) ->
+                "Gemini authorization error (403): $raw"
+            raw.contains("API key", ignoreCase = true) ->
+                "Invalid Gemini API key. Open Settings to verify your key or switch to Built-in Firebase AI."
+            raw.isNotEmpty() ->
+                "API Error (${providerDisplayName(config.mode)}): $raw"
+            else ->
+                "Failed to get a response from Gemini API. Please try again."
         }
     }
 
@@ -425,22 +555,15 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleTask(id: Long) {
         _uiState.update { state ->
-            state.copy(
-                tasks = state.tasks.map { task ->
-                    if (task.id == id) task.copy(isCompleted = !task.isCompleted) else task
-                }
-            )
+            state.copy(tasks = state.tasks.map { if (it.id == id) it.copy(isCompleted = !it.isCompleted) else it })
         }
     }
 
     fun deleteTask(id: Long) {
-        _uiState.update { state ->
-            state.copy(tasks = state.tasks.filterNot { it.id == id })
-        }
+        _uiState.update { state -> state.copy(tasks = state.tasks.filterNot { it.id == id }) }
     }
 
     fun onMicPermissionDenied() {
-        appendLog("Microphone Permission", "RECORD_AUDIO denied by user", LogSeverity.ERROR)
         _uiState.update {
             it.copy(
                 assistantState = AssistantState.ERROR,
@@ -450,11 +573,6 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onContactsPermissionResult(granted: Boolean) {
-        appendLog(
-            "Contacts Permission",
-            if (granted) "READ_CONTACTS granted" else "READ_CONTACTS denied",
-            if (granted) LogSeverity.TOOL else LogSeverity.ERROR
-        )
         _uiState.update {
             it.copy(
                 needsContactsPermission = !granted,
@@ -469,12 +587,10 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startLiveSession() {
         if (_uiState.value.assistantState == AssistantState.CONNECTING) return
+        audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
+        voiceEngine.stop()
+
         val activeConfig = _uiState.value.apiConfig
-        appendLog(
-            "Session Triggered",
-            "User activated Yhwach Voice (${providerDisplayName(activeConfig.mode)}, model=${activeConfig.liveModel})",
-            LogSeverity.INFO
-        )
         _uiState.update {
             it.copy(
                 assistantState = AssistantState.CONNECTING,
@@ -492,8 +608,6 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed starting Live session", e)
-                appendLog("Session Error", e.localizedMessage ?: "Start failed", LogSeverity.ERROR)
                 _uiState.update {
                     it.copy(
                         assistantState = AssistantState.ERROR,
@@ -506,6 +620,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopLiveSession() {
+        voiceEngine.stop()
         sessionJob?.cancel()
         sessionJob = viewModelScope.launch {
             liveManager.stopSession(notifyDisconnect = true, reason = null)
@@ -519,6 +634,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun interruptYhwach() {
+        voiceEngine.stop()
         audioPipeline.interruptPlayback()
         _uiState.update { state ->
             state.copy(
@@ -529,6 +645,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun runSpeakerDiagnosticTest() {
+        audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
         _uiState.update { it.copy(isSpeakerTesting = true) }
         audioPipeline.playDiagnosticTone()
     }
@@ -543,11 +660,6 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun appendLog(stage: String, detail: String, severity: LogSeverity) {
-        val logText = "[$stage] $detail"
-        when (severity) {
-            LogSeverity.ERROR -> Log.e(TAG, logText)
-            else -> Log.d(TAG, logText)
-        }
         val entry = AudioPipelineLog(
             timestamp = timeFormat.format(Date()),
             stage = stage,
@@ -555,13 +667,14 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             severity = severity
         )
         _uiState.update { state ->
-            val updated = (listOf(entry) + state.diagnosticLogs).take(MAX_LOG_ENTRIES)
-            state.copy(diagnosticLogs = updated)
+            state.copy(diagnosticLogs = (listOf(entry) + state.diagnosticLogs).take(MAX_LOG_ENTRIES))
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        animationTestJob?.cancel()
+        voiceEngine.release()
         audioPipeline.releaseAll()
     }
 }

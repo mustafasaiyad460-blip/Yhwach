@@ -51,7 +51,7 @@
     <string name="diagnostics_empty">Activate Voice or run Speaker Test to inspect pipeline events.</string>
     <string name="tasks_empty">No decrees recorded yet. Add a task below or tap Set a Task.</string>
     <string name="chat_empty">Speak with Voice On or type a message below to consult Yhwach.</string>
-    <string name="about_description">Yhwach is a real-time multi-language voice and chat AI assistant powered by Gemini Live. Speak naturally in English, Hindi, Hinglish, Marathi, Gujarati, Tamil, or any supported language, manage tasks, or trigger safe Android device actions.</string>
+    <string name="about_description">Yhwach is a real-time multi-language voice and chat AI assistant powered by Gemini Live and Yuhaba deep TTS. Speak naturally in English, Hindi, Hinglish, Marathi, Gujarati, Tamil, or any supported language, manage tasks, or trigger safe Android device actions.</string>
     <string name="muted_badge">Mic Muted</string>
     <string name="gemini_api_title">Gemini API Option</string>
     <string name="gemini_api_subtitle">Use built-in Firebase AI (no key required) or connect your own Gemini API key</string>
@@ -62,4 +62,8 @@
     <string name="gemini_test_key">Test Key</string>
     <string name="gemini_clear_key">Clear</string>
     <string name="cd_toggle_key_visibility">Toggle API key visibility</string>
+    <string name="action_test_animation">Test Animation</string>
+    <string name="action_testing_animation">Testing (3s)…</string>
+    <string name="cd_dismiss_error">Dismiss error banner</string>
+    <string name="chat_thinking">Yhwach is contemplating…</string>
 </resources>

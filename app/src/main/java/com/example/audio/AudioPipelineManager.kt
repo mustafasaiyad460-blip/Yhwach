@@ -31,7 +31,7 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-private const val TAG = "ArushiAudioPipeline"
+private const val TAG = "YhwachAudioPipeline"
 
 data class QueuedPcmChunk(
     val pcmBytes: ByteArray,
@@ -41,12 +41,10 @@ data class QueuedPcmChunk(
 )
 
 /**
- * Manages the native Android real-time audio I/O pipeline for Arushi:
- * - Capture: 16 kHz, 16-bit signed little-endian mono PCM via AudioRecord with hardware AEC/NS.
- * - Playback: Single persistent AudioTrack drained sequentially from a FIFO queue, extracting
- *   real-time smoothed RMS speech energy to drive Arushi's lip-sync animation accurately.
- * - Interruption: Immediate queue drain + AudioTrack pause/flush for crisp barge-in.
- * - Speaker Diagnostic: Plays a 440 Hz test tone through the exact same persistent AudioTrack.
+ * Real-time native Android audio I/O + PCM16 RMS amplitude analyzer:
+ * - Capture: 16 kHz PCM16 mono AudioRecord with hardware AEC/NS.
+ * - Playback: Persistent sequential AudioTrack emitting smoothed 20ms RMS speech amplitude
+ *   in exact real-time sync with voice output to drive Yhwach's downward lower-lip animation.
  */
 class AudioPipelineManager(
     private val onLog: (stage: String, detail: String, severity: LogSeverity) -> Unit
@@ -97,15 +95,10 @@ class AudioPipelineManager(
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
-        if (muted) {
-            _micLevel.value = 0f
-        }
+        if (muted) _micLevel.value = 0f
         onLog("Microphone", if (muted) "Microphone muted" else "Microphone unmuted", LogSeverity.AUDIO)
     }
 
-    /**
-     * Initializes or resumes the single persistent output AudioTrack on genuine user interaction.
-     */
     fun prepareOutputPipeline(sampleRateHz: Int = DEFAULT_OUTPUT_SAMPLE_RATE_HZ): Boolean {
         synchronized(trackLock) {
             val existing = audioTrack
@@ -115,11 +108,6 @@ class AudioPipelineManager(
             ) {
                 if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     existing.play()
-                    onLog(
-                        "AudioTrack",
-                        "Resumed persistent AudioTrack @ ${sampleRateHz}Hz (playState=${playStateLabel(existing.playState)})",
-                        LogSeverity.AUDIO
-                    )
                 }
                 _audioTrackStateLabel.value = playStateLabel(existing.playState)
                 ensurePlaybackWorkerRunning()
@@ -134,15 +122,11 @@ class AudioPipelineManager(
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBufBytes <= 0) {
-                onLog(
-                    "AudioTrack Error",
-                    "Invalid min buffer size ($minBufBytes) for ${sampleRateHz}Hz",
-                    LogSeverity.ERROR
-                )
+                onLog("AudioTrack Error", "Invalid min buffer size ($minBufBytes) for ${sampleRateHz}Hz", LogSeverity.ERROR)
                 return false
             }
 
-            val bufferBytes = maxOf(minBufBytes * 4, sampleRateHz * 2 / 5) // >= 200ms headroom
+            val bufferBytes = maxOf(minBufBytes * 4, sampleRateHz * 2 / 5)
             val attributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -175,10 +159,9 @@ class AudioPipelineManager(
                 _activeOutputSampleRate.value = sampleRateHz
                 _audioTrackStateLabel.value = playStateLabel(track.playState)
 
-                Log.d(TAG, "Persistent AudioTrack initialized & playing @ ${sampleRateHz}Hz, buf=$bufferBytes bytes")
                 onLog(
                     "AudioTrack Ready",
-                    "Persistent output graph active @ ${sampleRateHz}Hz mono PCM16 (buf=${bufferBytes}B, vol=MAX, state=${playStateLabel(track.playState)})",
+                    "Persistent output graph active @ ${sampleRateHz}Hz mono PCM16 (state=${playStateLabel(track.playState)})",
                     LogSeverity.AUDIO
                 )
                 ensurePlaybackWorkerRunning()
@@ -195,30 +178,19 @@ class AudioPipelineManager(
     private fun ensurePlaybackWorkerRunning() {
         if (playbackJob?.isActive == true) return
         playbackJob = audioScope.launch {
-            Log.d(TAG, "Sequential audio playback worker started")
             for ((gen, chunk) in playbackQueue) {
                 if (!isActive) break
-                if (gen != playbackGeneration.get()) {
-                    // Discard stale chunk from before an interruption
-                    continue
-                }
+                if (gen != playbackGeneration.get()) continue
                 playChunkSequentially(gen, chunk)
             }
         }
     }
 
-    /**
-     * Enqueues a decoded PCM16 audio chunk onto the sequential FIFO playback queue.
-     */
     fun enqueueAudioChunk(pcmBytes: ByteArray, mimeType: String, isDiagnosticTone: Boolean = false) {
-        if (pcmBytes.isEmpty()) {
-            onLog("PCM Decode", "Skipped empty audio chunk ($mimeType)", LogSeverity.INFO)
-            return
-        }
+        if (pcmBytes.isEmpty()) return
         val sampleRate = parseSampleRateFromMime(mimeType)
         isInterrupting.set(false)
         ensurePlaybackWorkerRunning()
-
         val gen = playbackGeneration.get()
         playbackQueue.trySend(
             gen to QueuedPcmChunk(
@@ -233,7 +205,7 @@ class AudioPipelineManager(
     private suspend fun playChunkSequentially(generation: Long, chunk: QueuedPcmChunk) {
         try {
             if (!prepareOutputPipeline(chunk.sampleRateHz)) {
-                onLog("Playback Error", "Output pipeline unavailable for chunk (${chunk.pcmBytes.size}B)", LogSeverity.ERROR)
+                onLog("Playback Error", "Output pipeline unavailable (${chunk.pcmBytes.size}B)", LogSeverity.ERROR)
                 return
             }
 
@@ -251,13 +223,12 @@ class AudioPipelineManager(
                     if (chunk.isDiagnosticTone) {
                         "Playing 440Hz speaker diagnostic tone (${chunk.pcmBytes.size}B @ ${chunk.sampleRateHz}Hz)"
                     } else {
-                        "Playing Gemini PCM16 audio (${chunk.pcmBytes.size}B @ ${chunk.sampleRateHz}Hz, mime=${chunk.mimeType})"
+                        "Playing PCM16 audio (${chunk.pcmBytes.size}B @ ${chunk.sampleRateHz}Hz, mime=${chunk.mimeType})"
                     },
                     LogSeverity.AUDIO
                 )
             }
 
-            // Ensure even byte count for 16-bit signed PCM little-endian samples
             val usableLength = chunk.pcmBytes.size and 1.inv()
             val subframeBytes = ((chunk.sampleRateHz * SUBFRAME_DURATION_MS) / 1000) * 2
             var offset = 0
@@ -265,14 +236,12 @@ class AudioPipelineManager(
 
             while (offset < usableLength) {
                 if (isInterrupting.get() || generation != playbackGeneration.get()) {
-                    onLog("Playback Interrupted", "Halted active PCM chunk mid-stream for barge-in", LogSeverity.AUDIO)
                     _outputAudioLevel.value = 0f
                     return
                 }
 
                 val sliceSize = min(subframeBytes, usableLength - offset)
                 val rms = computePcm16RmsNormalized(chunk.pcmBytes, offset, sliceSize)
-                // Fast attack, smooth release for expressive natural lip-sync
                 smoothedRms = if (rms > smoothedRms) {
                     smoothedRms * 0.35f + rms * 0.65f
                 } else {
@@ -283,19 +252,12 @@ class AudioPipelineManager(
                 val written = synchronized(trackLock) {
                     val activeTrack = audioTrack
                     if (activeTrack != null && activeTrack.state == AudioTrack.STATE_INITIALIZED) {
-                        activeTrack.write(
-                            chunk.pcmBytes,
-                            offset,
-                            sliceSize,
-                            AudioTrack.WRITE_BLOCKING
-                        )
+                        activeTrack.write(chunk.pcmBytes, offset, sliceSize, AudioTrack.WRITE_BLOCKING)
                     } else {
                         AudioTrack.ERROR_INVALID_OPERATION
                     }
                 }
-
                 if (written < 0) {
-                    Log.e(TAG, "AudioTrack.write returned error code: $written")
                     onLog("Playback Error", "AudioTrack.write failed with code $written", LogSeverity.ERROR)
                     break
                 }
@@ -304,7 +266,6 @@ class AudioPipelineManager(
 
             _chunksPlayed.value = _chunksPlayed.value + 1
 
-            // Schedule clean return to silent closed mouth if no subsequent chunk arrives promptly
             speakingTailJob?.cancel()
             speakingTailJob = audioScope.launch {
                 delay(SPEAKING_TAIL_HOLD_MS)
@@ -312,15 +273,6 @@ class AudioPipelineManager(
                     _outputAudioLevel.value = 0f
                     if (_isPlayingAudio.value) {
                         _isPlayingAudio.value = false
-                        onLog(
-                            "Playback Ended",
-                            if (chunk.isDiagnosticTone) {
-                                "440Hz speaker diagnostic tone finished cleanly"
-                            } else {
-                                "Audio playback queue drained (chunksPlayed=${_chunksPlayed.value})"
-                            },
-                            LogSeverity.AUDIO
-                        )
                     }
                 }
             }
@@ -334,20 +286,13 @@ class AudioPipelineManager(
         }
     }
 
-    /**
-     * Immediately stops active audio playback and clears all queued response chunks (barge-in).
-     */
     fun interruptPlayback() {
         isInterrupting.set(true)
         playbackGeneration.incrementAndGet()
         speakingTailJob?.cancel()
-
-        // Drain all queued old chunks immediately
-        var dropped = 0
         while (playbackQueue.tryReceive().isSuccess) {
-            dropped++
+            // drain queued chunks
         }
-
         synchronized(trackLock) {
             val track = audioTrack
             if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
@@ -361,21 +306,10 @@ class AudioPipelineManager(
                 }
             }
         }
-
         _outputAudioLevel.value = 0f
         _isPlayingAudio.value = false
-        onLog(
-            "Playback Interrupted",
-            "Cleared $dropped queued audio chunks and flushed AudioTrack for immediate barge-in",
-            LogSeverity.AUDIO
-        )
     }
 
-    /**
-     * Speaker Diagnostic Test:
-     * Generates a 450 ms 440 Hz sine wave (with smooth fade envelope) and plays it through the
-     * EXACT SAME persistent AudioTrack output pipeline used for Gemini Live audio.
-     */
     fun playDiagnosticTone() {
         val sampleRate = _activeOutputSampleRate.value.takeIf { it > 0 } ?: DEFAULT_OUTPUT_SAMPLE_RATE_HZ
         val durationMs = 480
@@ -395,23 +329,9 @@ class AudioPipelineManager(
                 .toShort()
             pcmBuffer.putShort(sample)
         }
-
-        onLog(
-            "Speaker Test",
-            "Generated 440Hz diagnostic tone (${totalSamples * 2}B @ ${sampleRate}Hz) -> routing to persistent AudioTrack",
-            LogSeverity.AUDIO
-        )
-        enqueueAudioChunk(
-            pcmBytes = pcmBuffer.array(),
-            mimeType = "audio/pcm;rate=$sampleRate",
-            isDiagnosticTone = true
-        )
+        enqueueAudioChunk(pcmBuffer.array(), "audio/pcm;rate=$sampleRate", isDiagnosticTone = true)
     }
 
-    /**
-     * Starts continuous 16kHz 16-bit mono PCM microphone capture and emits raw PCM chunks
-     * directly to Gemini Live.
-     */
     @SuppressLint("MissingPermission")
     fun startMicrophoneCapture(onAudioChunkCaptured: suspend (ByteArray) -> Unit): Boolean {
         stopMicrophoneCapture()
@@ -426,7 +346,7 @@ class AudioPipelineManager(
             return false
         }
 
-        val bufferSize = maxOf(minBufBytes * 2, 3200) // ~100ms buffer
+        val bufferSize = maxOf(minBufBytes * 2, 3200)
         val recorder = try {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
@@ -436,7 +356,6 @@ class AudioPipelineManager(
                 bufferSize
             )
         } catch (e: Exception) {
-            Log.e(TAG, "AudioRecord creation failed", e)
             onLog("Mic Error", "Failed to initialize AudioRecord: ${e.localizedMessage}", LogSeverity.ERROR)
             return false
         }
@@ -447,7 +366,6 @@ class AudioPipelineManager(
             return false
         }
 
-        // Enable hardware Acoustic Echo Cancellation & Noise Suppression when available
         val sessionId = recorder.audioSessionId
         if (AcousticEchoCanceler.isAvailable()) {
             echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
@@ -460,12 +378,12 @@ class AudioPipelineManager(
         recorder.startRecording()
         onLog(
             "Microphone Started",
-            "Capturing 16kHz 16-bit mono PCM (AEC=${echoCanceler?.enabled == true}, NS=${noiseSuppressor?.enabled == true})",
+            "Capturing 16kHz PCM16 mono (AEC=${echoCanceler?.enabled == true}, NS=${noiseSuppressor?.enabled == true})",
             LogSeverity.AUDIO
         )
 
         recordJob = audioScope.launch {
-            val readBuffer = ByteArray(1280) // 40ms frames @ 16kHz mono PCM16
+            val readBuffer = ByteArray(1280)
             var smoothedMic = 0f
             try {
                 while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -478,17 +396,12 @@ class AudioPipelineManager(
                         val rms = computePcm16RmsNormalized(readBuffer, 0, bytesRead)
                         smoothedMic = smoothedMic * 0.55f + rms * 0.45f
                         _micLevel.value = smoothedMic.coerceIn(0f, 1f)
-
-                        val chunkCopy = readBuffer.copyOf(bytesRead)
-                        onAudioChunkCaptured(chunkCopy)
-                    } else if (bytesRead < 0) {
-                        Log.w(TAG, "AudioRecord.read returned $bytesRead")
+                        onAudioChunkCaptured(readBuffer.copyOf(bytesRead))
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Microphone capture loop failed", e)
                 onLog("Mic Error", e.localizedMessage ?: "Capture loop failed", LogSeverity.ERROR)
             } finally {
                 _micLevel.value = 0f
@@ -510,13 +423,9 @@ class AudioPipelineManager(
 
         audioRecord?.let { rec ->
             try {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
                 rec.release()
-                onLog("Microphone Stopped", "AudioRecord released cleanly", LogSeverity.AUDIO)
-            } catch (e: Exception) {
-                Log.w(TAG, "Error stopping AudioRecord", e)
+            } catch (_: Exception) {
             }
         }
         audioRecord = null
@@ -528,9 +437,7 @@ class AudioPipelineManager(
         interruptPlayback()
         playbackJob?.cancel()
         playbackJob = null
-        synchronized(trackLock) {
-            releaseAudioTrackLocked()
-        }
+        synchronized(trackLock) { releaseAudioTrackLocked() }
         _audioTrackStateLabel.value = "RELEASED"
     }
 
@@ -550,19 +457,10 @@ class AudioPipelineManager(
     }
 
     fun parseSampleRateFromMime(mimeType: String): Int {
-        val match = SAMPLE_RATE_REGEX.find(mimeType)
-        val parsed = match?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return if (parsed != null && parsed in 8_000..96_000) {
-            parsed
-        } else {
-            DEFAULT_OUTPUT_SAMPLE_RATE_HZ
-        }
+        val parsed = SAMPLE_RATE_REGEX.find(mimeType)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return if (parsed != null && parsed in 8_000..96_000) parsed else DEFAULT_OUTPUT_SAMPLE_RATE_HZ
     }
 
-    /**
-     * Computes normalized RMS speech loudness (0f..1f) from signed 16-bit little-endian PCM bytes.
-     * Applies gentle perceptual boost so normal speaking volume drives expressive lip-sync.
-     */
     private fun computePcm16RmsNormalized(bytes: ByteArray, offset: Int, length: Int): Float {
         if (length < 2) return 0f
         var sumSquares = 0.0
@@ -572,7 +470,7 @@ class AudioPipelineManager(
         while (i < end) {
             val low = bytes[i].toInt() and 0xFF
             val high = bytes[i + 1].toInt()
-            val sample = (high shl 8) or low // signed 16-bit LE
+            val sample = (high shl 8) or low
             val normalized = sample / 32768.0
             sumSquares += normalized * normalized
             samples++
@@ -580,7 +478,6 @@ class AudioPipelineManager(
         }
         if (samples == 0) return 0f
         val rms = sqrt(sumSquares / samples).toFloat()
-        // Speech RMS typically sits around 0.03..0.28; map smoothly onto 0f..1f with noise gate
         val gated = (rms - 0.012f).coerceAtLeast(0f)
         return (gated * 4.2f).coerceIn(0f, 1f)
     }

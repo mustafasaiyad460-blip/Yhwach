@@ -29,13 +29,15 @@ private const val REST_BASE = "https://generativelanguage.googleapis.com/v1beta"
 private const val LIVE_WS_BASE =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
+data class SynthesizedAudioResult(
+    val audioBytes: ByteArray,
+    val mimeType: String,
+    val modelUsed: String
+)
+
 /**
  * Direct Gemini API client used ONLY when the user explicitly selects the
  * "Custom Gemini API Key" option in Settings and enters their own key.
- * Supports:
- * 1. API Key verification (`GET /v1beta/models`)
- * 2. Direct REST text generation (`POST /v1beta/models/{model}:generateContent`)
- * 3. Direct Gemini Live WebSocket bidirectional audio-to-audio + tool calling
  */
 class DirectGeminiApiClient(
     private val audioPipeline: AudioPipelineManager,
@@ -45,9 +47,15 @@ class DirectGeminiApiClient(
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Required for persistent WebSockets
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    private val restClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -56,9 +64,6 @@ class DirectGeminiApiClient(
     private val chunksSent = AtomicLong(0L)
     private val chunksReceived = AtomicLong(0L)
 
-    /**
-     * Verifies a user-provided Gemini API key against the Gemini Models endpoint.
-     */
     suspend fun testApiKey(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.length < 16) {
@@ -71,7 +76,7 @@ class DirectGeminiApiClient(
             .build()
 
         try {
-            httpClient.newCall(request).execute().use { response ->
+            restClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
                     val count = runCatching {
@@ -90,9 +95,6 @@ class DirectGeminiApiClient(
         }
     }
 
-    /**
-     * Generates a Yhwach text chat response using the user's Custom Gemini API Key.
-     */
     suspend fun generateTextReply(
         config: GeminiApiConfig,
         history: List<ChatMessage>,
@@ -100,15 +102,16 @@ class DirectGeminiApiClient(
     ): String = withContext(Dispatchers.IO) {
         val cleanKey = config.customApiKey.trim()
         if (cleanKey.isEmpty()) {
-            throw IllegalStateException("Custom Gemini API key is empty. Enter a key or switch to Built-in Firebase AI.")
+            throw IllegalStateException("Custom Gemini API key is empty. Enter a key in Settings or switch to Built-in Firebase AI.")
         }
 
+        val sanitizedHistory = sanitizeAlternatingHistory(history)
         val contentsArray = JSONArray()
-        history.takeLast(14).forEach { msg ->
+        sanitizedHistory.forEach { (role, text) ->
             contentsArray.put(
                 JSONObject().apply {
-                    put("role", if (msg.isUser) "user" else "model")
-                    put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                    put("role", role)
+                    put("parts", JSONArray().put(JSONObject().put("text", text)))
                 }
             )
         }
@@ -127,40 +130,168 @@ class DirectGeminiApiClient(
             put("contents", contentsArray)
         }
 
-        val request = Request.Builder()
-            .url("$REST_BASE/models/${config.textModel}:generateContent")
-            .header("x-goog-api-key", cleanKey)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
+        val candidateModels = listOf(
+            config.textModel,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+        ).distinct()
 
-        httpClient.newCall(request).execute().use { response ->
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val errMsg = runCatching {
-                    JSONObject(bodyStr).optJSONObject("error")?.optString("message")
-                }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
-                throw IllegalStateException("Gemini API error: $errMsg")
-            }
+        var lastError: Exception? = null
+        for ((idx, modelName) in candidateModels.withIndex()) {
+            val request = Request.Builder()
+                .url("$REST_BASE/models/$modelName:generateContent")
+                .header("x-goog-api-key", cleanKey)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
 
-            val root = JSONObject(bodyStr)
-            val candidates = root.optJSONArray("candidates")
-            val parts = candidates?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-            val textBuilder = StringBuilder()
-            if (parts != null) {
-                for (i in 0 until parts.length()) {
-                    val text = parts.optJSONObject(i)?.optString("text").orEmpty()
-                    if (text.isNotEmpty()) textBuilder.append(text)
+            try {
+                restClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val errMsg = runCatching {
+                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                        }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
+
+                        val retryNextModel = (response.code == 404 || response.code == 400 || response.code == 429 || response.code == 503) &&
+                            idx < candidateModels.lastIndex &&
+                            !errMsg.contains("API key", ignoreCase = true)
+
+                        if (retryNextModel) {
+                            Log.w(TAG, "Direct chat model $modelName failed (${response.code}: $errMsg); trying next model")
+                            lastError = IllegalStateException("Gemini API error ($modelName): $errMsg")
+                            return@use
+                        }
+                        throw IllegalStateException("Gemini API error: $errMsg")
+                    }
+
+                    val root = JSONObject(bodyStr)
+                    val parts = root.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                    val textBuilder = StringBuilder()
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val partObj = parts.optJSONObject(i) ?: continue
+                            if (partObj.optBoolean("thought", false)) continue
+                            val text = partObj.optString("text").orEmpty()
+                            if (text.isNotEmpty()) textBuilder.append(text)
+                        }
+                    }
+                    val resultText = textBuilder.toString().trim()
+                    if (resultText.isNotEmpty()) {
+                        return@withContext resultText
+                    }
+                    lastError = IllegalStateException("Gemini model $modelName returned an empty reply.")
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (idx == candidateModels.lastIndex || e.message?.contains("API key", ignoreCase = true) == true) {
+                    throw e
                 }
             }
-            textBuilder.toString().trim()
         }
+
+        throw (lastError ?: IllegalStateException("Failed to receive response from Gemini API."))
     }
 
-    /**
-     * Connects a direct Gemini Live WebSocket session using the user's Custom Gemini API Key.
-     */
+    suspend fun synthesizeTtsAudio(
+        apiKey: String,
+        text: String,
+        voiceName: String = GeminiApiConfig.DEFAULT_VOICE_NAME,
+        styleDirection: String
+    ): SynthesizedAudioResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            throw IllegalStateException("Custom Gemini API key is empty.")
+        }
+
+        val directedPrompt = "$styleDirection\n\n$text"
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", directedPrompt)))
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", voiceName)
+                            )
+                        )
+                    )
+                }
+            )
+        }
+
+        val ttsModels = listOf(
+            "gemini-2.5-flash-tts",
+            "gemini-2.5-flash-preview-tts"
+        )
+        var lastError: Exception? = null
+
+        for (modelName in ttsModels) {
+            val request = Request.Builder()
+                .url("$REST_BASE/models/$modelName:generateContent")
+                .header("x-goog-api-key", cleanKey)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            try {
+                restClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val errMsg = runCatching {
+                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                        }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
+                        lastError = IllegalStateException("TTS $modelName failed: $errMsg")
+                        return@use
+                    }
+
+                    val root = JSONObject(bodyStr)
+                    val parts = root.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                            val mime = inline.optString("mimeType")
+                            val b64 = inline.optString("data")
+                            if (mime.startsWith("audio/", ignoreCase = true) && b64.isNotEmpty()) {
+                                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                                if (decoded.isNotEmpty()) {
+                                    return@withContext SynthesizedAudioResult(
+                                        audioBytes = decoded,
+                                        mimeType = mime,
+                                        modelUsed = modelName
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    lastError = IllegalStateException("TTS $modelName returned no audio payload.")
+                }
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        throw (lastError ?: IllegalStateException("Gemini TTS unavailable."))
+    }
+
     suspend fun startLiveWebSocket(config: GeminiApiConfig): Boolean {
         stopLiveWebSocket(notifyDisconnect = false)
         chunksSent.set(0L)
@@ -193,8 +324,7 @@ class DirectGeminiApiClient(
         val socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 callbacks.onLog("Direct Live Open", "WebSocket connected — sending setup frame", LogSeverity.INFO)
-                val setupJson = buildSetupJson(config)
-                webSocket.send(setupJson.toString())
+                webSocket.send(buildSetupJson(config).toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -268,9 +398,6 @@ class DirectGeminiApiClient(
                 currentSocket.send(frame.toString())
                 val sent = chunksSent.incrementAndGet()
                 callbacks.onAudioChunkSent(sent)
-                if (sent == 1L || sent % 50L == 0L) {
-                    callbacks.onLog("Mic Stream -> Direct API", "Sent PCM16 chunk #$sent (${pcmBytes.size}B @ 16kHz)", LogSeverity.AUDIO)
-                }
             }
         }
 
@@ -297,7 +424,6 @@ class DirectGeminiApiClient(
                 )
                 .put("turnComplete", true)
         )
-        callbacks.onLog("Direct Live Text", "Sent text turn into active Direct Gemini Live session", LogSeverity.INFO)
         return socket.send(payload.toString())
     }
 
@@ -325,18 +451,15 @@ class DirectGeminiApiClient(
             val root = JSONObject(rawJson)
 
             if (root.has("setupComplete")) {
-                callbacks.onLog("Direct Setup Complete", "Direct Gemini Live session ready", LogSeverity.INFO)
                 if (!setupReady.isCompleted) setupReady.complete(Result.success(Unit))
                 return
             }
 
             root.optJSONObject("serverContent")?.let { content ->
                 if (content.optBoolean("interrupted", false)) {
-                    callbacks.onLog("Barge-In Interruption", "User interrupted — flushing playback queue", LogSeverity.AUDIO)
                     assistantTranscript.clear()
                     audioPipeline.interruptPlayback()
                 }
-
                 content.optJSONObject("inputTranscription")?.optString("text")?.let { txt ->
                     if (txt.isNotEmpty()) userTranscript.append(txt)
                 }
@@ -346,12 +469,10 @@ class DirectGeminiApiClient(
                         callbacks.onCaptionUpdate(assistantTranscript.toString().trim())
                     }
                 }
-
                 val parts = content.optJSONObject("modelTurn")?.optJSONArray("parts")
                 if (parts != null) {
                     for (i in 0 until parts.length()) {
-                        val part = parts.optJSONObject(i) ?: continue
-                        val inline = part.optJSONObject("inlineData") ?: continue
+                        val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
                         val mime = inline.optString("mimeType")
                         val b64 = inline.optString("data")
                         if (mime.startsWith("audio/", ignoreCase = true) && b64.isNotEmpty()) {
@@ -359,18 +480,10 @@ class DirectGeminiApiClient(
                             val sampleRate = audioPipeline.parseSampleRateFromMime(mime)
                             val rx = chunksReceived.incrementAndGet()
                             callbacks.onAudioChunkReceived(rx, mime, sampleRate)
-                            if (rx == 1L || rx % 12L == 0L) {
-                                callbacks.onLog(
-                                    "Direct Audio Received",
-                                    "Chunk #$rx: ${decoded.size}B, mime=$mime, rate=${sampleRate}Hz",
-                                    LogSeverity.AUDIO
-                                )
-                            }
                             audioPipeline.enqueueAudioChunk(decoded, mime)
                         }
                     }
                 }
-
                 if (content.optBoolean("turnComplete", false)) {
                     val u = userTranscript.toString().trim()
                     val a = assistantTranscript.toString().trim()
@@ -397,7 +510,6 @@ class DirectGeminiApiClient(
                             argsMap[k] = argsObj.optString(k)
                         }
                     }
-                    callbacks.onLog("Direct Tool Call", "$name($argsMap)", LogSeverity.TOOL)
                     val execution = actionHandler.executeTool(name, argsMap)
                     callbacks.onActionFeedback(execution.feedback, execution.requiresContactsPermission)
                     responses.put(
@@ -414,12 +526,10 @@ class DirectGeminiApiClient(
                         JSONObject().put("functionResponses", responses)
                     )
                     socket.send(toolRespFrame.toString())
-                    callbacks.onLog("Direct Tool Response", "Sent ${responses.length()} response(s)", LogSeverity.TOOL)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed parsing Direct Live message", e)
-            callbacks.onLog("Direct Parse Error", e.localizedMessage ?: "JSON error", LogSeverity.ERROR)
         }
     }
 
@@ -429,7 +539,6 @@ class DirectGeminiApiClient(
         } else {
             "models/${config.liveModel}"
         }
-
         val declarations = JSONArray().apply {
             put(functionDeclJson("openWhatsApp", "Opens WhatsApp on the user's Android device.", emptyMap()))
             put(
@@ -439,29 +548,10 @@ class DirectGeminiApiClient(
                     mapOf("appName" to "The app name to open")
                 )
             )
-            put(
-                functionDeclJson(
-                    "openUrl",
-                    "Opens a validated HTTPS/HTTP website URL in the browser.",
-                    mapOf("url" to "The website URL to open")
-                )
-            )
-            put(
-                functionDeclJson(
-                    "makeCall",
-                    "Opens the Android phone dialer pre-filled with the phone number.",
-                    mapOf("phoneNumber" to "Phone number digits to dial")
-                )
-            )
-            put(
-                functionDeclJson(
-                    "callContact",
-                    "Searches Android contacts by name and opens the dialer for a unique match.",
-                    mapOf("contactName" to "Contact name spoken by the user")
-                )
-            )
+            put(functionDeclJson("openUrl", "Opens a validated HTTPS/HTTP website URL in the browser.", mapOf("url" to "The website URL to open")))
+            put(functionDeclJson("makeCall", "Opens the Android phone dialer pre-filled with the phone number.", mapOf("phoneNumber" to "Phone number digits to dial")))
+            put(functionDeclJson("callContact", "Searches Android contacts by name and opens the dialer for a unique match.", mapOf("contactName" to "Contact name spoken by the user")))
         }
-
         return JSONObject().put(
             "setup",
             JSONObject().apply {
@@ -482,10 +572,7 @@ class DirectGeminiApiClient(
                         )
                     }
                 )
-                put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
-                )
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
                 put("inputAudioTranscription", JSONObject())
                 put("outputAudioTranscription", JSONObject())
                 put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations)))
@@ -493,27 +580,41 @@ class DirectGeminiApiClient(
         )
     }
 
-    private fun functionDeclJson(
-        name: String,
-        description: String,
-        stringParams: Map<String, String>
-    ): JSONObject = JSONObject().apply {
-        put("name", name)
-        put("description", description)
-        if (stringParams.isNotEmpty()) {
-            val props = JSONObject()
-            val req = JSONArray()
-            stringParams.forEach { (k, desc) ->
-                props.put(k, JSONObject().put("type", "STRING").put("description", desc))
-                req.put(k)
+    private fun functionDeclJson(name: String, description: String, stringParams: Map<String, String>): JSONObject =
+        JSONObject().apply {
+            put("name", name)
+            put("description", description)
+            if (stringParams.isNotEmpty()) {
+                val props = JSONObject()
+                val req = JSONArray()
+                stringParams.forEach { (k, desc) ->
+                    props.put(k, JSONObject().put("type", "STRING").put("description", desc))
+                    req.put(k)
+                }
+                put("parameters", JSONObject().put("type", "OBJECT").put("properties", props).put("required", req))
             }
-            put(
-                "parameters",
-                JSONObject()
-                    .put("type", "OBJECT")
-                    .put("properties", props)
-                    .put("required", req)
-            )
+        }
+
+    companion object {
+        fun sanitizeAlternatingHistory(history: List<ChatMessage>): List<Pair<String, String>> {
+            val merged = mutableListOf<Pair<String, String>>()
+            for (msg in history.takeLast(16)) {
+                val cleanText = msg.text.trim()
+                if (cleanText.isEmpty()) continue
+                val role = if (msg.isUser) "user" else "model"
+                if (merged.isEmpty()) {
+                    if (role == "user") merged += role to cleanText
+                } else if (merged.last().first == role) {
+                    val prev = merged.removeAt(merged.lastIndex)
+                    merged += role to "${prev.second}\n$cleanText"
+                } else {
+                    merged += role to cleanText
+                }
+            }
+            if (merged.isNotEmpty() && merged.last().first == "user") {
+                merged.removeAt(merged.lastIndex)
+            }
+            return merged
         }
     }
 }

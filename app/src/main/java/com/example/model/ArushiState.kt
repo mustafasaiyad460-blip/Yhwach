@@ -75,7 +75,9 @@ data class GeminiApiConfig(
         const val DEFAULT_LIVE_MODEL = "gemini-3.1-flash-live-preview"
         const val FALLBACK_LIVE_MODEL = "gemini-3.8-live"
         const val DEFAULT_TEXT_MODEL = "gemini-4-hydrogen"
-        const val DEFAULT_VOICE_NAME = "Fenrir"
+        const val DEFAULT_TTS_MODEL = "gemini-2.5-flash-tts"
+        const val FIREBASE_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+        const val DEFAULT_VOICE_NAME = "Algenib"
 
         val LIVE_MODEL_OPTIONS = listOf(
             "gemini-3.1-flash-live-preview",
@@ -87,6 +89,7 @@ data class GeminiApiConfig(
             "gemini-3.8-flash"
         )
         val VOICE_OPTIONS = listOf(
+            "Algenib",
             "Fenrir",
             "Charon",
             "Puck",
@@ -102,6 +105,7 @@ data class GeminiApiConfig(
 data class AudioTelemetry(
     val activeModel: String = GeminiApiConfig.DEFAULT_LIVE_MODEL,
     val activeProvider: String = "Firebase AI Logic",
+    val activeVoiceSource: String = "Gemini TTS (Algenib)",
     val inputSampleRateHz: Int = 16000,
     val outputSampleRateHz: Int = 24000,
     val outputMimeType: String = "audio/pcm;rate=24000",
@@ -118,8 +122,13 @@ data class ArushiUiState(
     val isMicMuted: Boolean = false,
     val isSpeakerTesting: Boolean = false,
     val isSendingText: Boolean = false,
+    val isTestingAnimation: Boolean = false,
+    val isTtsSpeaking: Boolean = false,
     val micLevel: Float = 0f,
     val outputAudioLevel: Float = 0f,
+    val simulatedSpeechLevel: Float = 0f,
+    val ttsSpeechLevel: Float = 0f,
+    val animationTestBlinkPulse: Int = 0,
     val liveCaption: String = "",
     val inputDraft: String = "",
     val errorMessage: String? = null,
@@ -131,4 +140,7 @@ data class ArushiUiState(
     val apiKeyTestState: ApiKeyTestState = ApiKeyTestState.Idle,
     val telemetry: AudioTelemetry = AudioTelemetry(),
     val diagnosticLogs: List<AudioPipelineLog> = emptyList()
-)
+) {
+    val effectiveMouthAmplitude: Float
+        get() = maxOf(outputAudioLevel, ttsSpeechLevel, simulatedSpeechLevel).coerceIn(0f, 1f)
+}
