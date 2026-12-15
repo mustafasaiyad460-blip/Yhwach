@@ -64,13 +64,131 @@ class DirectGeminiApiClient(
     private val chunksSent = AtomicLong(0L)
     private val chunksReceived = AtomicLong(0L)
 
+    @Volatile
+    private var cachedWorkingKeyHash: Int = 0
+    @Volatile
+    private var cachedDiscoveredTextModels: List<String> = emptyList()
+    @Volatile
+    private var cachedDiscoveredTtsModels: List<String> = emptyList()
+    @Volatile
+    private var cachedPreferredModel: String? = null
+
+    /**
+     * Queries GET /v1beta/models with the user's Custom Gemini API key to automatically discover
+     * currently active, non-retired models so requests NEVER fail with "model is no longer available".
+     */
+    private fun discoverAvailableModels(apiKey: String, forceRefresh: Boolean = false): Pair<List<String>, List<String>> {
+        val keyHash = apiKey.hashCode()
+        if (!forceRefresh && cachedWorkingKeyHash == keyHash && cachedDiscoveredTextModels.isNotEmpty()) {
+            return cachedDiscoveredTextModels to cachedDiscoveredTtsModels
+        }
+
+        val discoveredText = mutableListOf<String>()
+        val discoveredTts = mutableListOf<String>()
+        try {
+            val request = Request.Builder()
+                .url("$REST_BASE/models?pageSize=100")
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
+
+            restClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return emptyList<String>() to emptyList()
+                val bodyStr = response.body?.string().orEmpty()
+                val modelsArr = JSONObject(bodyStr).optJSONArray("models") ?: return emptyList<String>() to emptyList()
+                for (i in 0 until modelsArr.length()) {
+                    val m = modelsArr.optJSONObject(i) ?: continue
+                    val fullName = m.optString("name").removePrefix("models/").trim()
+                    if (fullName.isEmpty()) continue
+                    val methodsArr = m.optJSONArray("supportedGenerationMethods")
+                    var supportsGenerate = false
+                    if (methodsArr != null) {
+                        for (j in 0 until methodsArr.length()) {
+                            if (methodsArr.optString(j) == "generateContent") {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                    }
+                    if (!supportsGenerate) continue
+                    val lower = fullName.lowercase()
+                    if (!lower.startsWith("gemini-")) continue
+                    if ("embedding" in lower || "imagen" in lower || "veo" in lower || "aqa" in lower || "robotics" in lower || "computer-use" in lower) continue
+                    if ("tts" in lower) {
+                        discoveredTts += fullName
+                    } else if ("image" !in lower && "live" !in lower && "native-audio" !in lower && "deep-research" !in lower &&
+                        !lower.startsWith("gemini-1.") && !lower.startsWith("gemini-2.0") && !lower.startsWith("gemini-2.5")
+                    ) {
+                        discoveredText += fullName
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Dynamic model discovery failed: ${e.localizedMessage}")
+        }
+
+        // Rank fastest, newest active flash-lite & flash models first
+        val rankedText = discoveredText.distinct().sortedBy { name ->
+            val l = name.lowercase()
+            when {
+                "flash-lite-latest" in l -> 0
+                "flash-latest" in l -> 1
+                "flash-lite" in l && ("3." in l || "4" in l) -> 2
+                "hydrogen" in l -> 3
+                "flash" in l && ("3." in l || "4" in l) && "preview" !in l -> 4
+                "flash" in l && ("3." in l || "4" in l) -> 5
+                "flash-lite" in l -> 6
+                "flash" in l -> 7
+                "pro" in l -> 9
+                else -> 12
+            }
+        }
+        val rankedTts = discoveredTts.distinct().filterNot { it.lowercase().startsWith("gemini-2.5") }.sortedBy { name ->
+            val l = name.lowercase()
+            when {
+                "3.1" in l || "3." in l -> 0
+                "flash" in l -> 1
+                else -> 5
+            }
+        }
+
+        if (rankedText.isNotEmpty() || rankedTts.isNotEmpty()) {
+            cachedWorkingKeyHash = keyHash
+            cachedDiscoveredTextModels = rankedText
+            cachedDiscoveredTtsModels = rankedTts
+            callbacks.onLog(
+                "Models Discovered",
+                "Active key models: ${rankedText.take(4).joinToString(", ").ifEmpty { "none" }}",
+                LogSeverity.INFO
+            )
+        }
+        return rankedText to rankedTts
+    }
+
+    private fun buildTextCandidateList(config: GeminiApiConfig, apiKey: String): List<String> {
+        val (discovered, _) = discoverAvailableModels(apiKey)
+        val combined = buildList {
+            cachedPreferredModel?.let { add(it) }
+            addAll(discovered)
+            add("gemini-flash-lite-latest")
+            add("gemini-flash-latest")
+            add(config.textModel)
+            add("gemini-3.5-flash-lite")
+            add("gemini-4-hydrogen")
+            add("gemini-3.8-flash")
+            add("gemini-3-flash-preview")
+            add("gemini-3.1-flash-lite-preview")
+        }
+        return combined.distinct().take(8)
+    }
+
     suspend fun testApiKey(apiKey: String): Result<String> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.length < 16) {
             return@withContext Result.failure(IllegalArgumentException("API key looks too short."))
         }
         val request = Request.Builder()
-            .url("$REST_BASE/models?pageSize=5")
+            .url("$REST_BASE/models?pageSize=50")
             .header("x-goog-api-key", cleanKey)
             .get()
             .build()
@@ -79,10 +197,14 @@ class DirectGeminiApiClient(
             restClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body?.string().orEmpty()
                 if (response.isSuccessful) {
-                    val count = runCatching {
-                        JSONObject(bodyStr).optJSONArray("models")?.length() ?: 0
-                    }.getOrDefault(0)
-                    Result.success("Gemini API key verified ($count+ models accessible)")
+                    val (discoveredText, _) = discoverAvailableModels(cleanKey, forceRefresh = true)
+                    val topModel = discoveredText.firstOrNull()
+                    val summary = if (topModel != null) {
+                        "Key verified (${discoveredText.size} active models, using $topModel)"
+                    } else {
+                        "Gemini API key verified"
+                    }
+                    Result.success(summary)
                 } else {
                     val errorMsg = runCatching {
                         JSONObject(bodyStr).optJSONObject("error")?.optString("message")
@@ -130,69 +252,8 @@ class DirectGeminiApiClient(
             put("contents", contentsArray)
         }
 
-        val candidateModels = listOf(
-            config.textModel,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite"
-        ).distinct()
-
-        var lastError: Exception? = null
-        for ((idx, modelName) in candidateModels.withIndex()) {
-            val request = Request.Builder()
-                .url("$REST_BASE/models/$modelName:generateContent")
-                .header("x-goog-api-key", cleanKey)
-                .post(payload.toString().toRequestBody(jsonMediaType))
-                .build()
-
-            try {
-                restClient.newCall(request).execute().use { response ->
-                    val bodyStr = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        val errMsg = runCatching {
-                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
-                        }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
-
-                        val retryNextModel = (response.code == 404 || response.code == 400 || response.code == 429 || response.code == 503) &&
-                            idx < candidateModels.lastIndex &&
-                            !errMsg.contains("API key", ignoreCase = true)
-
-                        if (retryNextModel) {
-                            Log.w(TAG, "Direct chat model $modelName failed (${response.code}: $errMsg); trying next model")
-                            lastError = IllegalStateException("Gemini API error ($modelName): $errMsg")
-                            return@use
-                        }
-                        throw IllegalStateException("Gemini API error: $errMsg")
-                    }
-
-                    val root = JSONObject(bodyStr)
-                    val parts = root.optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                    val textBuilder = StringBuilder()
-                    if (parts != null) {
-                        for (i in 0 until parts.length()) {
-                            val partObj = parts.optJSONObject(i) ?: continue
-                            if (partObj.optBoolean("thought", false)) continue
-                            val text = partObj.optString("text").orEmpty()
-                            if (text.isNotEmpty()) textBuilder.append(text)
-                        }
-                    }
-                    val resultText = textBuilder.toString().trim()
-                    if (resultText.isNotEmpty()) {
-                        return@withContext resultText
-                    }
-                    lastError = IllegalStateException("Gemini model $modelName returned an empty reply.")
-                }
-            } catch (e: Exception) {
-                lastError = e
-                if (idx == candidateModels.lastIndex || e.message?.contains("API key", ignoreCase = true) == true) {
-                    throw e
-                }
-            }
-        }
-
-        throw (lastError ?: IllegalStateException("Failed to receive response from Gemini API."))
+        val candidateModels = buildTextCandidateList(config, cleanKey)
+        executeGenerateContentWithFallback(cleanKey, payload, candidateModels)
     }
 
     suspend fun generateAudioTurnReply(
@@ -247,11 +308,15 @@ class DirectGeminiApiClient(
             put("contents", contentsArray)
         }
 
-        val candidateModels = listOf(
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite"
-        )
+        val candidateModels = buildTextCandidateList(config, cleanKey)
+        executeGenerateContentWithFallback(cleanKey, payload, candidateModels)
+    }
 
+    private fun executeGenerateContentWithFallback(
+        cleanKey: String,
+        payload: JSONObject,
+        candidateModels: List<String>
+    ): String {
         var lastError: Exception? = null
         for ((idx, modelName) in candidateModels.withIndex()) {
             val request = Request.Builder()
@@ -267,12 +332,27 @@ class DirectGeminiApiClient(
                         val errMsg = runCatching {
                             JSONObject(bodyStr).optJSONObject("error")?.optString("message")
                         }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
-                        lastError = IllegalStateException("Gemini API error ($modelName): $errMsg")
-                        if (idx < candidateModels.lastIndex && !errMsg.contains("API key", ignoreCase = true)) {
+
+                        val isBadKey = errMsg.contains("API key", ignoreCase = true) || response.code == 401
+                        val retryNextModel = !isBadKey && idx < candidateModels.lastIndex && (
+                            response.code == 404 ||
+                                response.code == 400 ||
+                                response.code == 429 ||
+                                response.code == 503 ||
+                                errMsg.contains("no longer", ignoreCase = true) ||
+                                errMsg.contains("not found", ignoreCase = true) ||
+                                errMsg.contains("not supported", ignoreCase = true)
+                            )
+
+                        if (retryNextModel) {
+                            Log.w(TAG, "Direct model $modelName unavailable (${response.code}: $errMsg); trying next active model")
+                            if (cachedPreferredModel == modelName) cachedPreferredModel = null
+                            lastError = IllegalStateException("Gemini API error ($modelName): $errMsg")
                             return@use
                         }
-                        throw lastError!!
+                        throw IllegalStateException("Gemini API error ($modelName): $errMsg")
                     }
+
                     val root = JSONObject(bodyStr)
                     val parts = root.optJSONArray("candidates")
                         ?.optJSONObject(0)
@@ -287,16 +367,21 @@ class DirectGeminiApiClient(
                             if (text.isNotEmpty()) textBuilder.append(text)
                         }
                     }
-                    val reply = textBuilder.toString().trim()
-                    if (reply.isNotEmpty()) return@withContext reply
-                    lastError = IllegalStateException("Gemini returned an empty reply for your voice.")
+                    val resultText = textBuilder.toString().trim()
+                    if (resultText.isNotEmpty()) {
+                        cachedPreferredModel = modelName
+                        return resultText
+                    }
+                    lastError = IllegalStateException("Gemini model $modelName returned an empty reply.")
                 }
             } catch (e: Exception) {
                 lastError = e
-                if (idx == candidateModels.lastIndex) throw e
+                if (idx == candidateModels.lastIndex || e.message?.contains("API key", ignoreCase = true) == true) {
+                    throw e
+                }
             }
         }
-        throw (lastError ?: IllegalStateException("Could not process voice audio with Gemini API."))
+        throw (lastError ?: IllegalStateException("Failed to receive response from Gemini API."))
     }
 
     suspend fun synthesizeTtsAudio(
@@ -339,10 +424,8 @@ class DirectGeminiApiClient(
             )
         }
 
-        val ttsModels = listOf(
-            "gemini-2.5-flash-tts",
-            "gemini-2.5-flash-preview-tts"
-        )
+        val (_, discoveredTts) = discoverAvailableModels(cleanKey)
+        val ttsModels = (discoveredTts + listOf("gemini-3.1-flash-tts-preview")).distinct().take(3)
         var lastError: Exception? = null
 
         for (modelName in ttsModels) {

@@ -80,16 +80,15 @@ data class GeminiApiConfig(
 ) {
     companion object {
         const val DEFAULT_LIVE_MODEL = "gemini-3.1-flash-live-preview"
-        const val FALLBACK_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-09-2025"
+        const val FALLBACK_LIVE_MODEL = "gemini-3.1-flash-live-preview"
         const val DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
         const val FALLBACK_TEXT_MODEL = "gemini-4-hydrogen"
-        const val DEFAULT_TTS_MODEL = "gemini-2.5-flash-tts"
+        const val DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview"
         const val FIREBASE_TTS_MODEL = "gemini-3.1-flash-tts-preview"
         const val DEFAULT_VOICE_NAME = "Algenib"
 
         val LIVE_MODEL_OPTIONS = listOf(
-            "gemini-3.1-flash-live-preview",
-            "gemini-2.5-flash-native-audio-preview-09-2025"
+            "gemini-3.1-flash-live-preview"
         )
         val TEXT_MODEL_OPTIONS = listOf(
             "gemini-3.5-flash-lite",

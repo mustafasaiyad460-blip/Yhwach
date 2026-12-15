@@ -779,12 +779,13 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 if (reply.isBlank()) {
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        state.copy(
+                            assistantState = if (state.isSessionActive) AssistantState.LISTENING else AssistantState.IDLE,
                             errorMessage = "Could not hear clear speech. Please speak clearly and try again."
                         )
                     }
-                    scheduleResumeSmartListeningIfActive()
+                    scheduleResumeSmartListeningIfActive(delayMs = 450L)
                 } else {
                     upsertAssistantMessage(replyId, reply, isVoice = true)
                     _uiState.update { it.copy(assistantState = AssistantState.SPEAKING) }
@@ -793,17 +794,25 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Smart voice turn timed out", e)
                 appendLog("Voice Timeout", "Gemini voice request timed out", LogSeverity.ERROR)
-                _uiState.update {
-                    it.copy(errorMessage = "Voice request timed out. Check your internet connection and speak again.")
+                _uiState.update { state ->
+                    state.copy(
+                        assistantState = if (state.isSessionActive) AssistantState.LISTENING else AssistantState.IDLE,
+                        errorMessage = "Voice request timed out. Check your internet connection and speak again."
+                    )
                 }
-                scheduleResumeSmartListeningIfActive()
+                scheduleResumeSmartListeningIfActive(delayMs = 600L)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Smart voice turn failed", e)
                 val friendlyError = formatFriendlyApiError(e, configSnapshot)
                 appendLog("Voice Error", friendlyError, LogSeverity.ERROR)
-                _uiState.update { it.copy(errorMessage = friendlyError) }
+                _uiState.update { state ->
+                    state.copy(
+                        assistantState = if (state.isSessionActive) AssistantState.LISTENING else AssistantState.ERROR,
+                        errorMessage = friendlyError
+                    )
+                }
                 scheduleResumeSmartListeningIfActive(delayMs = 1_200L)
             }
         }
