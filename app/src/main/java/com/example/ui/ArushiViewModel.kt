@@ -212,6 +212,9 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         },
         onFallbackUtteranceFinished = {
             scheduleResumeSmartListeningIfActive()
+        },
+        onVolumeWarning = { warning ->
+            _uiState.update { state -> state.copy(errorMessage = warning) }
         }
     )
 

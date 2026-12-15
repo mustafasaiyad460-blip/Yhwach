@@ -464,12 +464,14 @@ class AudioPipelineManager(
                             onSpeechDetectedChanged(false)
                             _micLevel.value = 0f
 
-                            // Stop mic cleanly while Gemini processes and speaks to eliminate echo
                             if (rawPcm.size >= 4_000) {
+                                // CRITICAL: Stop & release hardware AudioRecord BEFORE sending or speaking,
+                                // otherwise many Android phones mute/attenuate TextToSpeech & MediaPlayer!
+                                releaseRecorderInstance(recorder)
                                 val wavBytes = wrapPcm16AsWav(rawPcm, INPUT_SAMPLE_RATE_HZ)
                                 onLog(
                                     "Voice Captured",
-                                    "Captured ${(speechDurationMs / 1000f).let { String.format("%.1fs", it) }} (${wavBytes.size / 1024}KB WAV) -> sending to Gemini",
+                                    "Captured ${(speechDurationMs / 1000f).let { String.format("%.1fs", it) }} (${wavBytes.size / 1024}KB WAV) -> mic released, sending to Gemini",
                                     LogSeverity.AUDIO
                                 )
                                 onUtteranceCaptured(wavBytes)
@@ -489,11 +491,64 @@ class AudioPipelineManager(
                 Log.e(TAG, "Smart voice capture loop error", e)
                 onCaptureError(e.localizedMessage ?: "Microphone capture failed")
             } finally {
+                releaseRecorderInstance(recorder)
                 onSpeechDetectedChanged(false)
                 _micLevel.value = 0f
             }
         }
         return true
+    }
+
+    /**
+     * Pauses and flushes the PCM AudioTrack before Android TextToSpeech or MediaPlayer speaks
+     * so there is zero audio stream contention on the device speaker.
+     */
+    fun pauseOutputForExternalSpeech() {
+        isInterrupting.set(true)
+        playbackGeneration.incrementAndGet()
+        speakingTailJob?.cancel()
+        while (playbackQueue.tryReceive().isSuccess) {
+            // drain queued PCM
+        }
+        synchronized(trackLock) {
+            val track = audioTrack
+            if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                try {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                    }
+                    _audioTrackStateLabel.value = playStateLabel(track.playState)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed pausing AudioTrack for TTS", e)
+                }
+            }
+        }
+        _outputAudioLevel.value = 0f
+        _isPlayingAudio.value = false
+    }
+
+    private fun releaseRecorderInstance(recorder: AudioRecord) {
+        try {
+            echoCanceler?.release()
+            noiseSuppressor?.release()
+        } catch (_: Exception) {
+        }
+        echoCanceler = null
+        noiseSuppressor = null
+        try {
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            recorder.release()
+        } catch (_: Exception) {
+        }
+        if (audioRecord === recorder) {
+            audioRecord = null
+        }
     }
 
     @SuppressLint("MissingPermission")
