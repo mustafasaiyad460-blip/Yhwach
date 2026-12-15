@@ -8,6 +8,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.SystemClock
 import android.util.Log
 import com.example.model.LogSeverity
 import kotlinx.coroutines.CancellationException
@@ -22,11 +23,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -41,10 +44,11 @@ data class QueuedPcmChunk(
 )
 
 /**
- * Real-time native Android audio I/O + PCM16 RMS amplitude analyzer:
- * - Capture: 16 kHz PCM16 mono AudioRecord with hardware AEC/NS.
- * - Playback: Persistent sequential AudioTrack emitting smoothed 20ms RMS speech amplitude
- *   in exact real-time sync with voice output to drive Yhwach's downward lower-lip animation.
+ * Low-latency, zero-lag Android audio pipeline:
+ * - Smart Utterance Capture (16kHz PCM16 -> WAV) with full-gain MIC source + adaptive noise floor VAD
+ *   + instant manual "Send Now" flush so voice input ALWAYS works reliably even in noisy rooms.
+ * - Live Streaming Capture for Gemini Live mode.
+ * - Persistent sequential AudioTrack emitting throttled 30fps RMS lip-sync amplitude.
  */
 class AudioPipelineManager(
     private val onLog: (stage: String, detail: String, severity: LogSeverity) -> Unit
@@ -52,8 +56,10 @@ class AudioPipelineManager(
     companion object {
         const val INPUT_SAMPLE_RATE_HZ = 16_000
         const val DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000
-        private const val SUBFRAME_DURATION_MS = 20
-        private const val SPEAKING_TAIL_HOLD_MS = 180L
+        private const val SUBFRAME_DURATION_MS = 25
+        private const val SPEAKING_TAIL_HOLD_MS = 160L
+        private const val UI_EMIT_MIN_INTERVAL_MS = 33L
+        private const val UI_LEVEL_DELTA_EPS = 0.018f
         private val SAMPLE_RATE_REGEX = Regex("rate=(\\d+)", RegexOption.IGNORE_CASE)
     }
 
@@ -68,7 +74,7 @@ class AudioPipelineManager(
     private val _isPlayingAudio = MutableStateFlow(false)
     val isPlayingAudio: StateFlow<Boolean> = _isPlayingAudio.asStateFlow()
 
-    private val _audioTrackStateLabel = MutableStateFlow("UNINITIALIZED")
+    private val _audioTrackStateLabel = MutableStateFlow("READY")
     val audioTrackStateLabel: StateFlow<String> = _audioTrackStateLabel.asStateFlow()
 
     private val _activeOutputSampleRate = MutableStateFlow(DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
@@ -79,6 +85,7 @@ class AudioPipelineManager(
 
     private val isMuted = AtomicBoolean(false)
     private val isInterrupting = AtomicBoolean(false)
+    private val forceFlushUtterance = AtomicBoolean(false)
     private val playbackGeneration = AtomicLong(0L)
 
     private var audioRecord: AudioRecord? = null
@@ -97,6 +104,10 @@ class AudioPipelineManager(
         isMuted.set(muted)
         if (muted) _micLevel.value = 0f
         onLog("Microphone", if (muted) "Microphone muted" else "Microphone unmuted", LogSeverity.AUDIO)
+    }
+
+    fun flushCurrentUtteranceNow() {
+        forceFlushUtterance.set(true)
     }
 
     fun prepareOutputPipeline(sampleRateHz: Int = DEFAULT_OUTPUT_SAMPLE_RATE_HZ): Boolean {
@@ -126,7 +137,7 @@ class AudioPipelineManager(
                 return false
             }
 
-            val bufferBytes = maxOf(minBufBytes * 4, sampleRateHz * 2 / 5)
+            val bufferBytes = maxOf(minBufBytes * 3, sampleRateHz * 2 / 5)
             val attributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -158,12 +169,6 @@ class AudioPipelineManager(
                 currentTrackSampleRate = sampleRateHz
                 _activeOutputSampleRate.value = sampleRateHz
                 _audioTrackStateLabel.value = playStateLabel(track.playState)
-
-                onLog(
-                    "AudioTrack Ready",
-                    "Persistent output graph active @ ${sampleRateHz}Hz mono PCM16 (state=${playStateLabel(track.playState)})",
-                    LogSeverity.AUDIO
-                )
                 ensurePlaybackWorkerRunning()
                 true
             } catch (e: Exception) {
@@ -218,21 +223,14 @@ class AudioPipelineManager(
             speakingTailJob?.cancel()
             if (!_isPlayingAudio.value) {
                 _isPlayingAudio.value = true
-                onLog(
-                    "Playback Started",
-                    if (chunk.isDiagnosticTone) {
-                        "Playing 440Hz speaker diagnostic tone (${chunk.pcmBytes.size}B @ ${chunk.sampleRateHz}Hz)"
-                    } else {
-                        "Playing PCM16 audio (${chunk.pcmBytes.size}B @ ${chunk.sampleRateHz}Hz, mime=${chunk.mimeType})"
-                    },
-                    LogSeverity.AUDIO
-                )
             }
 
             val usableLength = chunk.pcmBytes.size and 1.inv()
             val subframeBytes = ((chunk.sampleRateHz * SUBFRAME_DURATION_MS) / 1000) * 2
             var offset = 0
             var smoothedRms = _outputAudioLevel.value
+            var lastEmitMs = 0L
+            var lastEmittedVal = smoothedRms
 
             while (offset < usableLength) {
                 if (isInterrupting.get() || generation != playbackGeneration.get()) {
@@ -245,9 +243,15 @@ class AudioPipelineManager(
                 smoothedRms = if (rms > smoothedRms) {
                     smoothedRms * 0.35f + rms * 0.65f
                 } else {
-                    smoothedRms * 0.68f + rms * 0.32f
+                    smoothedRms * 0.65f + rms * 0.35f
                 }
-                _outputAudioLevel.value = smoothedRms.coerceIn(0f, 1f)
+                val clamped = smoothedRms.coerceIn(0f, 1f)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastEmitMs >= UI_EMIT_MIN_INTERVAL_MS && abs(clamped - lastEmittedVal) >= UI_LEVEL_DELTA_EPS) {
+                    _outputAudioLevel.value = clamped
+                    lastEmitMs = now
+                    lastEmittedVal = clamped
+                }
 
                 val written = synchronized(trackLock) {
                     val activeTrack = audioTrack
@@ -332,52 +336,180 @@ class AudioPipelineManager(
         enqueueAudioChunk(pcmBuffer.array(), "audio/pcm;rate=$sampleRate", isDiagnosticTone = true)
     }
 
+    /**
+     * Fast, ultra-reliable Smart Voice Capture with adaptive noise floor VAD:
+     * - Opens MIC (full gain) with automatic fallback to VOICE_RECOGNITION / VOICE_COMMUNICATION.
+     * - Keeps a 360ms pre-roll ring buffer so initial syllables are never clipped.
+     * - Auto-submits cleanly after ~950ms of silence OR immediately on flushCurrentUtteranceNow().
+     * - Outputs a standard 16kHz PCM16 mono WAV byte array for direct Gemini multimodal understanding.
+     */
+    @SuppressLint("MissingPermission")
+    fun startUtteranceCapture(
+        onSpeechDetectedChanged: (Boolean) -> Unit,
+        onUtteranceCaptured: suspend (ByteArray) -> Unit,
+        onCaptureError: (String) -> Unit
+    ): Boolean {
+        stopMicrophoneCapture()
+        forceFlushUtterance.set(false)
+
+        val recorder = openBestAudioRecord(preferCommunicationSource = false)
+        if (recorder == null) {
+            onCaptureError("Unable to open device microphone. Please check microphone permission.")
+            return false
+        }
+
+        audioRecord = recorder
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            stopMicrophoneCapture()
+            onCaptureError("Failed to start microphone recording: ${e.localizedMessage}")
+            return false
+        }
+
+        onLog("Smart Mic Active", "Listening @ 16kHz mono (adaptive VAD + instant send)", LogSeverity.AUDIO)
+
+        recordJob = audioScope.launch {
+            val frameBytes = 1280 // 40ms @ 16kHz mono PCM16
+            val readBuffer = ByteArray(frameBytes)
+            val preRollFrames = ArrayDeque<ByteArray>(10)
+            val utteranceStream = ByteArrayOutputStream(64 * 1024)
+
+            var noiseFloor = 0.018f
+            var calibrationFrames = 0
+            var consecutiveSpeechFrames = 0
+            var isCapturingSpeech = false
+            var speechStartMs = 0L
+            var lastVoiceMs = 0L
+            var smoothedMic = 0f
+            var lastEmitMs = 0L
+            var lastEmittedMic = 0f
+
+            try {
+                while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    val bytesRead = recorder.read(readBuffer, 0, readBuffer.size)
+                    if (bytesRead <= 0) {
+                        delay(10L)
+                        continue
+                    }
+
+                    if (isMuted.get()) {
+                        if (_micLevel.value != 0f) _micLevel.value = 0f
+                        continue
+                    }
+
+                    val chunkCopy = readBuffer.copyOf(bytesRead)
+                    val rawRms = computeRawRms(chunkCopy, 0, bytesRead)
+                    val normalizedLevel = ((rawRms - 0.008f).coerceAtLeast(0f) * 5.2f).coerceIn(0f, 1f)
+                    smoothedMic = smoothedMic * 0.50f + normalizedLevel * 0.50f
+
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastEmitMs >= UI_EMIT_MIN_INTERVAL_MS && abs(smoothedMic - lastEmittedMic) >= UI_LEVEL_DELTA_EPS) {
+                        _micLevel.value = smoothedMic
+                        lastEmitMs = now
+                        lastEmittedMic = smoothedMic
+                    }
+
+                    // Adaptive noise floor calibration during silence
+                    if (!isCapturingSpeech) {
+                        if (calibrationFrames < 6) {
+                            noiseFloor = if (calibrationFrames == 0) rawRms else (noiseFloor * 0.7f + rawRms * 0.3f)
+                            calibrationFrames++
+                        } else if (rawRms < noiseFloor * 1.8f) {
+                            noiseFloor = (noiseFloor * 0.94f + rawRms * 0.06f).coerceIn(0.006f, 0.085f)
+                        }
+                    }
+
+                    val speechThreshold = maxOf(0.022f, noiseFloor * 2.15f).coerceAtMost(0.14f)
+                    val isSpeechFrame = rawRms >= speechThreshold
+
+                    if (!isCapturingSpeech) {
+                        preRollFrames.addLast(chunkCopy)
+                        while (preRollFrames.size > 9) preRollFrames.removeFirst()
+
+                        if (isSpeechFrame) {
+                            consecutiveSpeechFrames++
+                        } else {
+                            consecutiveSpeechFrames = 0
+                        }
+
+                        // Trigger speech capture after 2 voiced frames (~80ms) OR manual flush if user spoke
+                        if (consecutiveSpeechFrames >= 2 || forceFlushUtterance.get()) {
+                            isCapturingSpeech = true
+                            speechStartMs = now
+                            lastVoiceMs = now
+                            utteranceStream.reset()
+                            for (pre in preRollFrames) {
+                                utteranceStream.write(pre)
+                            }
+                            preRollFrames.clear()
+                            onSpeechDetectedChanged(true)
+                        }
+                    } else {
+                        utteranceStream.write(chunkCopy)
+                        if (isSpeechFrame) {
+                            lastVoiceMs = now
+                        }
+
+                        val speechDurationMs = now - speechStartMs
+                        val silenceDurationMs = now - lastVoiceMs
+                        val manualFlush = forceFlushUtterance.getAndSet(false)
+
+                        val shouldFinish = manualFlush ||
+                            (speechDurationMs >= 360L && silenceDurationMs >= 950L) ||
+                            speechDurationMs >= 13_500L
+
+                        if (shouldFinish) {
+                            val rawPcm = utteranceStream.toByteArray()
+                            onSpeechDetectedChanged(false)
+                            _micLevel.value = 0f
+
+                            // Stop mic cleanly while Gemini processes and speaks to eliminate echo
+                            if (rawPcm.size >= 4_000) {
+                                val wavBytes = wrapPcm16AsWav(rawPcm, INPUT_SAMPLE_RATE_HZ)
+                                onLog(
+                                    "Voice Captured",
+                                    "Captured ${(speechDurationMs / 1000f).let { String.format("%.1fs", it) }} (${wavBytes.size / 1024}KB WAV) -> sending to Gemini",
+                                    LogSeverity.AUDIO
+                                )
+                                onUtteranceCaptured(wavBytes)
+                                return@launch
+                            } else {
+                                // Too brief / accidental click -> keep listening seamlessly
+                                isCapturingSpeech = false
+                                consecutiveSpeechFrames = 0
+                                utteranceStream.reset()
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Smart voice capture loop error", e)
+                onCaptureError(e.localizedMessage ?: "Microphone capture failed")
+            } finally {
+                onSpeechDetectedChanged(false)
+                _micLevel.value = 0f
+            }
+        }
+        return true
+    }
+
     @SuppressLint("MissingPermission")
     fun startMicrophoneCapture(onAudioChunkCaptured: suspend (ByteArray) -> Unit): Boolean {
         stopMicrophoneCapture()
 
-        val minBufBytes = AudioRecord.getMinBufferSize(
-            INPUT_SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBufBytes <= 0) {
-            onLog("Mic Error", "Invalid AudioRecord buffer size: $minBufBytes", LogSeverity.ERROR)
+        val recorder = openBestAudioRecord(preferCommunicationSource = true)
+        if (recorder == null) {
+            onLog("Mic Error", "Failed to initialize AudioRecord for Live Stream", LogSeverity.ERROR)
             return false
-        }
-
-        val bufferSize = maxOf(minBufBytes * 2, 3200)
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                INPUT_SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize
-            )
-        } catch (e: Exception) {
-            onLog("Mic Error", "Failed to initialize AudioRecord: ${e.localizedMessage}", LogSeverity.ERROR)
-            return false
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            onLog("Mic Error", "AudioRecord failed to reach STATE_INITIALIZED", LogSeverity.ERROR)
-            return false
-        }
-
-        val sessionId = recorder.audioSessionId
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
         }
 
         audioRecord = recorder
         recorder.startRecording()
         onLog(
-            "Microphone Started",
+            "Live Mic Started",
             "Capturing 16kHz PCM16 mono (AEC=${echoCanceler?.enabled == true}, NS=${noiseSuppressor?.enabled == true})",
             LogSeverity.AUDIO
         )
@@ -385,17 +517,24 @@ class AudioPipelineManager(
         recordJob = audioScope.launch {
             val readBuffer = ByteArray(1280)
             var smoothedMic = 0f
+            var lastEmitMs = 0L
+            var lastEmittedMic = 0f
             try {
                 while (isActive && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     val bytesRead = recorder.read(readBuffer, 0, readBuffer.size)
                     if (bytesRead > 0) {
                         if (isMuted.get()) {
-                            _micLevel.value = 0f
+                            if (_micLevel.value != 0f) _micLevel.value = 0f
                             continue
                         }
                         val rms = computePcm16RmsNormalized(readBuffer, 0, bytesRead)
                         smoothedMic = smoothedMic * 0.55f + rms * 0.45f
-                        _micLevel.value = smoothedMic.coerceIn(0f, 1f)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastEmitMs >= UI_EMIT_MIN_INTERVAL_MS && abs(smoothedMic - lastEmittedMic) >= UI_LEVEL_DELTA_EPS) {
+                            _micLevel.value = smoothedMic.coerceIn(0f, 1f)
+                            lastEmitMs = now
+                            lastEmittedMic = smoothedMic
+                        }
                         onAudioChunkCaptured(readBuffer.copyOf(bytesRead))
                     }
                 }
@@ -410,7 +549,59 @@ class AudioPipelineManager(
         return true
     }
 
+    @SuppressLint("MissingPermission")
+    private fun openBestAudioRecord(preferCommunicationSource: Boolean): AudioRecord? {
+        val minBufBytes = AudioRecord.getMinBufferSize(
+            INPUT_SAMPLE_RATE_HZ,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBufBytes <= 0) return null
+        val bufferSize = maxOf(minBufBytes * 2, 4096)
+
+        val candidateSources = if (preferCommunicationSource) {
+            listOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION
+            )
+        } else {
+            listOf(
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            )
+        }
+
+        for (source in candidateSources) {
+            try {
+                val rec = AudioRecord(
+                    source,
+                    INPUT_SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    val sessionId = rec.audioSessionId
+                    if (preferCommunicationSource && AcousticEchoCanceler.isAvailable()) {
+                        echoCanceler = runCatching { AcousticEchoCanceler.create(sessionId)?.apply { enabled = true } }.getOrNull()
+                    }
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = runCatching { NoiseSuppressor.create(sessionId)?.apply { enabled = true } }.getOrNull()
+                    }
+                    return rec
+                }
+                rec.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioSource $source failed: ${e.localizedMessage}")
+            }
+        }
+        return null
+    }
+
     fun stopMicrophoneCapture() {
+        forceFlushUtterance.set(false)
         recordJob?.cancel()
         recordJob = null
         try {
@@ -461,7 +652,32 @@ class AudioPipelineManager(
         return if (parsed != null && parsed in 8_000..96_000) parsed else DEFAULT_OUTPUT_SAMPLE_RATE_HZ
     }
 
-    private fun computePcm16RmsNormalized(bytes: ByteArray, offset: Int, length: Int): Float {
+    private fun wrapPcm16AsWav(pcmData: ByteArray, sampleRateHz: Int): ByteArray {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRateHz * channels * bitsPerSample / 8
+        val blockAlign = channels * bitsPerSample / 8
+        val totalDataLen = pcmData.size + 36
+
+        val out = ByteBuffer.allocate(44 + pcmData.size).order(ByteOrder.LITTLE_ENDIAN)
+        out.put("RIFF".toByteArray(Charsets.US_ASCII))
+        out.putInt(totalDataLen)
+        out.put("WAVE".toByteArray(Charsets.US_ASCII))
+        out.put("fmt ".toByteArray(Charsets.US_ASCII))
+        out.putInt(16) // PCM fmt chunk size
+        out.putShort(1) // AudioFormat = 1 (PCM)
+        out.putShort(channels.toShort())
+        out.putInt(sampleRateHz)
+        out.putInt(byteRate)
+        out.putShort(blockAlign.toShort())
+        out.putShort(bitsPerSample.toShort())
+        out.put("data".toByteArray(Charsets.US_ASCII))
+        out.putInt(pcmData.size)
+        out.put(pcmData)
+        return out.array()
+    }
+
+    private fun computeRawRms(bytes: ByteArray, offset: Int, length: Int): Float {
         if (length < 2) return 0f
         var sumSquares = 0.0
         var samples = 0
@@ -477,7 +693,11 @@ class AudioPipelineManager(
             i += 2
         }
         if (samples == 0) return 0f
-        val rms = sqrt(sumSquares / samples).toFloat()
+        return sqrt(sumSquares / samples).toFloat()
+    }
+
+    private fun computePcm16RmsNormalized(bytes: ByteArray, offset: Int, length: Int): Float {
+        val rms = computeRawRms(bytes, offset, length)
         val gated = (rms - 0.012f).coerceAtLeast(0f)
         return (gated * 4.2f).coerceIn(0f, 1f)
     }

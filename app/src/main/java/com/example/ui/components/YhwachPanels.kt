@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircleOutline
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CheckBox
@@ -78,15 +79,20 @@ import com.example.ui.theme.TextDimAsh
 import com.example.ui.theme.TextGoldLight
 import com.example.ui.theme.TextMutedSilver
 import com.example.ui.theme.TextWarmWhite
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun YhwachSidebarContent(
     uiState: ArushiUiState,
+    mouthAmplitudeFlow: StateFlow<Float>,
+    micLevelFlow: StateFlow<Float>,
     onSelectSection: (YhwachSection) -> Unit,
     onToggleVoice: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
+    val isVoiceAnimated = uiState.isSessionActive ||
+        uiState.assistantState == AssistantState.SPEAKING ||
+        uiState.assistantState == AssistantState.THINKING
 
     Column(
         modifier = modifier
@@ -107,7 +113,11 @@ fun YhwachSidebarContent(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.fillMaxWidth()
         ) {
-            AlmightyEyeEmblem(pulseIntensity = activeEnergy, modifier = Modifier.size(66.dp))
+            AlmightyEyeEmblem(
+                isActive = isVoiceAnimated,
+                energyFlow = mouthAmplitudeFlow,
+                modifier = Modifier.size(66.dp)
+            )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = stringResource(R.string.app_name),
@@ -133,7 +143,13 @@ fun YhwachSidebarContent(
             SidebarNavItem(Icons.Outlined.Info, stringResource(R.string.nav_about), uiState.currentSection == YhwachSection.ABOUT, "nav_about_button") { onSelectSection(YhwachSection.ABOUT) }
         }
 
-        OnlineStatusCard(uiState = uiState, onClick = onToggleVoice, modifier = Modifier.fillMaxWidth())
+        OnlineStatusCard(
+            uiState = uiState,
+            mouthAmplitudeFlow = mouthAmplitudeFlow,
+            micLevelFlow = micLevelFlow,
+            onClick = onToggleVoice,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 
@@ -183,12 +199,15 @@ private fun SidebarNavItem(
 @Composable
 fun OnlineStatusCard(
     uiState: ArushiUiState,
+    mouthAmplitudeFlow: StateFlow<Float>,
+    micLevelFlow: StateFlow<Float>,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val dotColor = when (uiState.assistantState) {
         AssistantState.ERROR -> ErrorCrimson
         AssistantState.CONNECTING -> ConnectingGold
+        AssistantState.THINKING -> ImperialGoldBright
         AssistantState.SPEAKING -> SpeakingAmber
         AssistantState.LISTENING -> ListeningGold
         AssistantState.IDLE -> OnlineEmerald
@@ -197,18 +216,18 @@ fun OnlineStatusCard(
         AssistantState.IDLE -> stringResource(R.string.status_online)
         AssistantState.CONNECTING -> stringResource(R.string.voice_connecting)
         AssistantState.LISTENING -> stringResource(R.string.state_listening)
+        AssistantState.THINKING -> "Thinking"
         AssistantState.SPEAKING -> "Speaking"
         AssistantState.ERROR -> "Offline"
     }
     val statusSubtitle = when (uiState.assistantState) {
         AssistantState.IDLE -> stringResource(R.string.status_ready)
-        AssistantState.CONNECTING -> "Gemini Live"
-        AssistantState.LISTENING -> if (uiState.isMicMuted) "Mic muted" else "Voice active"
+        AssistantState.CONNECTING -> "Linking voice"
+        AssistantState.LISTENING -> if (uiState.isMicMuted) "Mic muted" else "Speak now"
+        AssistantState.THINKING -> "Replying fast"
         AssistantState.SPEAKING -> "Audio live"
         AssistantState.ERROR -> "Tap to retry"
     }
-
-    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -226,8 +245,9 @@ fun OnlineStatusCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             GoldenVoiceBars(
-                energy = activeEnergy,
                 isActive = uiState.isSessionActive || uiState.assistantState == AssistantState.SPEAKING,
+                energyFlow = mouthAmplitudeFlow,
+                secondaryEnergyFlow = micLevelFlow,
                 modifier = Modifier.size(width = 24.dp, height = 22.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
@@ -326,6 +346,8 @@ fun MyPersonalityCard(modifier: Modifier = Modifier) {
 @Composable
 fun YhwachBottomInputBar(
     uiState: ArushiUiState,
+    mouthAmplitudeFlow: StateFlow<Float>,
+    micLevelFlow: StateFlow<Float>,
     onDraftChange: (String) -> Unit,
     onSendMessage: () -> Unit,
     onToggleVoice: () -> Unit,
@@ -333,7 +355,7 @@ fun YhwachBottomInputBar(
 ) {
     val isVoiceActive = uiState.isSessionActive
     val isConnecting = uiState.assistantState == AssistantState.CONNECTING
-    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
+    val isThinking = uiState.assistantState == AssistantState.THINKING
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -343,15 +365,33 @@ fun YhwachBottomInputBar(
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = ObsidianPanel.copy(alpha = 0.92f),
-            border = BorderStroke(1.2.dp, ImperialGoldBright.copy(alpha = 0.85f)),
+            border = BorderStroke(
+                width = 1.2.dp,
+                color = if (isVoiceActive) ListeningGold else ImperialGoldBright.copy(alpha = 0.85f)
+            ),
             modifier = Modifier.weight(1f).height(54.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(Icons.Outlined.Mic, contentDescription = null, tint = ImperialGold.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
+                // Fully clickable 48dp Mic button inside the input bar
+                IconButton(
+                    onClick = onToggleVoice,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(if (isVoiceActive) ImperialGoldGlow.copy(alpha = 0.35f) else Color.Transparent)
+                        .testTag("inline_mic_button")
+                ) {
+                    Icon(
+                        imageVector = if (isVoiceActive) Icons.Filled.Mic else Icons.Outlined.Mic,
+                        contentDescription = stringResource(R.string.cd_voice_toggle),
+                        tint = if (isVoiceActive) ListeningGold else ImperialGoldBright,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
 
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (uiState.inputDraft.isEmpty()) {
@@ -423,12 +463,13 @@ fun YhwachBottomInputBar(
                 .padding(horizontal = 14.dp)
                 .testTag("power_mic_button")
         ) {
-            if (isConnecting) {
+            if (isConnecting || isThinking) {
                 CircularProgressIndicator(color = ImperialGoldBright, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             } else {
                 GoldenVoiceBars(
-                    energy = activeEnergy,
                     isActive = isVoiceActive || uiState.assistantState == AssistantState.SPEAKING,
+                    energyFlow = mouthAmplitudeFlow,
+                    secondaryEnergyFlow = micLevelFlow,
                     modifier = Modifier.size(width = 24.dp, height = 18.dp)
                 )
             }
@@ -436,6 +477,7 @@ fun YhwachBottomInputBar(
             Text(
                 text = when {
                     isConnecting -> stringResource(R.string.voice_connecting)
+                    isThinking -> "Replying…"
                     isVoiceActive -> stringResource(R.string.voice_live)
                     else -> stringResource(R.string.voice_on)
                 },

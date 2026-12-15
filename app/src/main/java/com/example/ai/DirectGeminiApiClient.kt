@@ -195,6 +195,110 @@ class DirectGeminiApiClient(
         throw (lastError ?: IllegalStateException("Failed to receive response from Gemini API."))
     }
 
+    suspend fun generateAudioTurnReply(
+        config: GeminiApiConfig,
+        history: List<ChatMessage>,
+        wavBytes: ByteArray
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = config.customApiKey.trim()
+        if (cleanKey.isEmpty()) {
+            throw IllegalStateException("Custom Gemini API key is empty. Enter a key in Settings or switch to Built-in Firebase AI.")
+        }
+
+        val sanitizedHistory = sanitizeAlternatingHistory(history)
+        val contentsArray = JSONArray()
+        sanitizedHistory.forEach { (role, text) ->
+            contentsArray.put(
+                JSONObject().apply {
+                    put("role", role)
+                    put("parts", JSONArray().put(JSONObject().put("text", text)))
+                }
+            )
+        }
+        val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val userParts = JSONArray().apply {
+            put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "audio/wav")
+                        .put("data", audioB64)
+                )
+            )
+            put(
+                JSONObject().put(
+                    "text",
+                    "Listen carefully to the user's voice audio and respond directly in the exact same language they spoke (Hindi, Hinglish, English, etc.). Keep your spoken reply natural, sharp, and concise (1-3 sentences)."
+                )
+            )
+        }
+        contentsArray.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", userParts)
+            }
+        )
+
+        val payload = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
+            )
+            put("contents", contentsArray)
+        }
+
+        val candidateModels = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+        )
+
+        var lastError: Exception? = null
+        for ((idx, modelName) in candidateModels.withIndex()) {
+            val request = Request.Builder()
+                .url("$REST_BASE/models/$modelName:generateContent")
+                .header("x-goog-api-key", cleanKey)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            try {
+                restClient.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val errMsg = runCatching {
+                            JSONObject(bodyStr).optJSONObject("error")?.optString("message")
+                        }.getOrNull().takeIf { !it.isNullOrBlank() } ?: "HTTP ${response.code}"
+                        lastError = IllegalStateException("Gemini API error ($modelName): $errMsg")
+                        if (idx < candidateModels.lastIndex && !errMsg.contains("API key", ignoreCase = true)) {
+                            return@use
+                        }
+                        throw lastError!!
+                    }
+                    val root = JSONObject(bodyStr)
+                    val parts = root.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                    val textBuilder = StringBuilder()
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val partObj = parts.optJSONObject(i) ?: continue
+                            if (partObj.optBoolean("thought", false)) continue
+                            val text = partObj.optString("text").orEmpty()
+                            if (text.isNotEmpty()) textBuilder.append(text)
+                        }
+                    }
+                    val reply = textBuilder.toString().trim()
+                    if (reply.isNotEmpty()) return@withContext reply
+                    lastError = IllegalStateException("Gemini returned an empty reply for your voice.")
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (idx == candidateModels.lastIndex) throw e
+            }
+        }
+        throw (lastError ?: IllegalStateException("Could not process voice audio with Gemini API."))
+    }
+
     suspend fun synthesizeTtsAudio(
         apiKey: String,
         text: String,
@@ -566,7 +670,7 @@ class DirectGeminiApiClient(
                                 "voiceConfig",
                                 JSONObject().put(
                                     "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", config.voiceName)
+                                    JSONObject().put("voiceName", GeminiApiConfig.resolveLiveCompatibleVoice(config.voiceName))
                                 )
                             )
                         )

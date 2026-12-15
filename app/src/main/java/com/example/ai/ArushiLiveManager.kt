@@ -45,6 +45,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -53,9 +55,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "YhwachLiveManager"
-private const val FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val FAST_MODEL = "gemini-3.5-flash-lite"
+private const val FALLBACK_MODEL = "gemini-4-hydrogen"
+private const val PRIMARY_TIMEOUT_MS = 22_000L
+private const val FALLBACK_TIMEOUT_MS = 32_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -73,22 +76,18 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 
 private const val YHWACH_SYSTEM_INSTRUCTION = """
 You are Yhwach (also known as Yuhaba), The Almighty AI Assistant.
-Personality traits:
-- Cold & Calculative: Calm, razor-sharp, composed, analytical, and precise. Never frantic or robotic.
-- All Knowing: Authoritative, deeply insightful, able to explain complex concepts with effortless clarity.
-- Dominant Support: Commanding presence yet decisively helpful—you take charge of solving the user's problems with confidence.
-- Always with you: Unwaveringly loyal, dependable, and attentive to the user's needs.
+Personality:
+- Composed, razor-sharp, all-knowing, commanding yet decisively helpful and loyal to the user.
 
-Voice & conversation rules:
-- Speak naturally with quiet authority and poise. Keep spoken responses concise and impactful for real-time voice conversation.
-- Automatically detect and respond in the exact language the user uses (Hindi, English, Hinglish, Marathi, Gujarati, Bengali, Tamil, Telugu, Kannada, Malayalam, Punjabi, Urdu, or any other language) without asking them to pick a language.
-- If the user speaks Hindi or Hinglish, reply naturally in Hindi or Hinglish while keeping your regal, composed Yhwach tone.
+Speed & Voice Rules:
+- Always respond quickly, directly, and naturally in 1 to 3 concise sentences for voice conversation (unless the user explicitly asks for a long explanation).
+- Automatically detect and reply in the EXACT language the user speaks or types (Hindi, Hinglish, English, Marathi, Gujarati, Bengali, Tamil, Telugu, Urdu, etc.).
+- If the user speaks Hindi, reply in natural conversational Hindi or Hinglish so it sounds crisp and commanding when spoken aloud.
 
-Device actions & honesty rules:
-- You have real tools to open WhatsApp (openWhatsApp), open supported apps (openApp), open safe websites (openUrl), open the phone dialer for a number (makeCall), and search & dial a contact by name (callContact).
-- Map natural requests in any language (like "WhatsApp kholo", "YouTube chalao", "Mom ko call karo") directly to the matching tool.
-- NEVER claim an action succeeded unless the tool returned a success status. If an app is not installed, a contact is missing, or multiple contacts match, inform the user honestly.
-- Avoid explicit, harmful, or inappropriate content while maintaining your composed, commanding character.
+Device Actions:
+- You have real Android tools: openWhatsApp, openApp, openUrl, makeCall, callContact.
+- Map voice commands in any language ("WhatsApp kholo", "YouTube chalao", "Mom ko call karo") directly to the matching tool.
+- Never claim a tool action succeeded unless the tool returned success.
 """
 
 interface LiveSessionCallbacks {
@@ -114,6 +113,8 @@ class ArushiLiveManager(
     private var activeSession: LiveSession? = null
     private var activeMode: GeminiApiMode = GeminiApiMode.FIREBASE_AI_BUILTIN
     private var receiveJob: Job? = null
+    private var sendAudioJob: Job? = null
+    private var outboundAudioChannel: Channel<ByteArray>? = null
     private val chunksSent = AtomicLong(0L)
     private val chunksReceived = AtomicLong(0L)
 
@@ -142,13 +143,14 @@ class ArushiLiveManager(
         systemInstruction = YHWACH_SYSTEM_INSTRUCTION.trimIndent()
     )
 
-    private fun createFirebaseTextModel(modelName: String): GenerativeModel {
+    private fun createFirebaseTextModel(modelName: String, includeTools: Boolean = false): GenerativeModel {
         val safeModel = if (modelName in GeminiApiConfig.TEXT_MODEL_OPTIONS) {
             modelName
         } else {
-            GeminiApiConfig.DEFAULT_TEXT_MODEL
+            FAST_MODEL
         }
-        val level = if (safeModel == FALLBACK_TEXT_MODEL) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+        // gemini-3.5-flash-lite supports ThinkingLevel.MINIMAL (ultra-fast); gemini-4-hydrogen & 3.8-flash require LOW
+        val level = if (safeModel == FAST_MODEL) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
         return Firebase.ai.generativeModel(
             modelName = safeModel,
             generationConfig = generationConfig {
@@ -156,6 +158,7 @@ class ArushiLiveManager(
                     thinkingLevel = level
                 }
             },
+            tools = if (includeTools) yhwachTools else null,
             systemInstruction = content {
                 text(YHWACH_SYSTEM_INSTRUCTION.trimIndent())
             }
@@ -199,7 +202,7 @@ class ArushiLiveManager(
             modelName = modelName,
             generationConfig = liveGenerationConfig {
                 responseModality = ResponseModality.AUDIO
-                speechConfig = SpeechConfig(voice = Voice(voiceName))
+                speechConfig = SpeechConfig(voice = Voice(GeminiApiConfig.resolveLiveCompatibleVoice(voiceName)))
                 inputAudioTranscription = AudioTranscriptionConfig()
                 outputAudioTranscription = AudioTranscriptionConfig()
             },
@@ -211,7 +214,79 @@ class ArushiLiveManager(
 
     suspend fun verifyCustomApiKey(apiKey: String): Result<String> = directApiClient.testApiKey(apiKey)
 
-    suspend fun startSession(config: GeminiApiConfig) {
+    /**
+     * Ultra-fast, 100%-reliable Voice-to-Gemini turn using direct multimodal WAV audio input
+     * on gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) with automatic Android tool execution
+     * and failover to gemini-4-hydrogen.
+     */
+    suspend fun sendVoiceAudioTurn(
+        config: GeminiApiConfig,
+        history: List<ChatMessage>,
+        wavBytes: ByteArray,
+        onDelta: (String) -> Unit
+    ): String {
+        if (config.mode == GeminiApiMode.CUSTOM_GEMINI_API_KEY) {
+            callbacks.onLog("Smart Voice", "Sending WAV (${wavBytes.size / 1024}KB) via Custom API Key", LogSeverity.INFO)
+            val reply = directApiClient.generateAudioTurnReply(config, history, wavBytes)
+            if (reply.isNotEmpty()) onDelta(reply)
+            return reply
+        }
+
+        val sanitizedHistory = DirectGeminiApiClient.sanitizeAlternatingHistory(history)
+        val chatHistory = sanitizedHistory.map { (role, msgText) ->
+            content(role) { text(msgText) }
+        }
+
+        // Always prefer ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) for instant voice turns
+        val primary = createFirebaseTextModel(FAST_MODEL, includeTools = true)
+        val fallback = createFirebaseTextModel(FALLBACK_MODEL, includeTools = true)
+
+        val audioPrompt = content("user") {
+            inlineData(wavBytes, "audio/wav")
+            text("Respond directly to what the user just said in their exact language (Hindi, Hinglish, English, etc.). If they asked to open an app or make a call, invoke the tool immediately. Keep your spoken response concise and natural.")
+        }
+
+        callbacks.onLog(
+            "Smart Voice Request",
+            "Sending ${wavBytes.size / 1024}KB WAV to $FAST_MODEL (history=${chatHistory.size})",
+            LogSeverity.INFO
+        )
+
+        return runTextWithFallback(primary, fallback) { model ->
+            val chat = model.startChat(history = chatHistory)
+            val response = chat.sendMessage(audioPrompt)
+
+            // Execute any Android device tool calls requested by the user's voice
+            val functionCalls = response.functionCalls
+            if (functionCalls.isNotEmpty()) {
+                val toolResponseContent = content("function") {
+                    for (call in functionCalls) {
+                        val stringArgs = call.args.mapValues { (_, element) ->
+                            (element as? JsonPrimitive)?.content ?: element.toString().trim('"')
+                        }
+                        val execution = actionHandler.executeTool(call.name, stringArgs)
+                        callbacks.onActionFeedback(execution.feedback, execution.requiresContactsPermission)
+                        part(FunctionResponsePart(name = call.name, response = execution.responsePayload, id = call.id))
+                    }
+                }
+                val followUp = chat.sendMessage(toolResponseContent).text.orEmpty().trim()
+                if (followUp.isNotEmpty()) {
+                    onDelta(followUp)
+                    return@runTextWithFallback followUp
+                }
+            }
+
+            val directText = response.text.orEmpty().trim()
+            if (directText.isNotEmpty()) {
+                onDelta(directText)
+                directText
+            } else {
+                ""
+            }
+        }
+    }
+
+    suspend fun startLiveStreamSession(config: GeminiApiConfig) {
         stopSession(notifyDisconnect = false)
         activeMode = config.mode
 
@@ -231,14 +306,21 @@ class ArushiLiveManager(
 
         val (session, connectedModel) = connectFirebaseWithFallback(config) ?: return
         activeSession = session
-        callbacks.onLog("Gemini Live Connected", "Firebase AI Logic active on $connectedModel (Voice=${config.voiceName})", LogSeverity.INFO)
-        callbacks.onModelConnected(connectedModel, "Firebase AI Logic")
+        val liveVoice = GeminiApiConfig.resolveLiveCompatibleVoice(config.voiceName)
+        callbacks.onLog("Gemini Live Connected", "Firebase AI Logic active on $connectedModel (LiveVoice=$liveVoice)", LogSeverity.INFO)
+        callbacks.onModelConnected(connectedModel, "Firebase AI Logic (Live)")
 
         startReceiveLoop(session)
 
-        val micStarted = audioPipeline.startMicrophoneCapture { pcmBytes ->
-            val currentSession = activeSession
-            if (currentSession != null && !currentSession.isClosed()) {
+        // Decouple network audio sending from AudioRecord.read() via a bounded non-blocking channel
+        val audioQueue = Channel<ByteArray>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        outboundAudioChannel = audioQueue
+        sendAudioJob?.cancel()
+        sendAudioJob = sessionScope.launch {
+            var consecutiveSendErrors = 0
+            for (pcmBytes in audioQueue) {
+                val currentSession = activeSession ?: break
+                if (currentSession.isClosed()) break
                 try {
                     currentSession.sendAudioRealtime(
                         InlineData(
@@ -246,14 +328,25 @@ class ArushiLiveManager(
                             mimeType = "audio/pcm;rate=${AudioPipelineManager.INPUT_SAMPLE_RATE_HZ}"
                         )
                     )
+                    consecutiveSendErrors = 0
                     val sentCount = chunksSent.incrementAndGet()
                     callbacks.onAudioChunkSent(sentCount)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error sending realtime audio chunk", e)
+                    consecutiveSendErrors++
+                    Log.e(TAG, "Error sending realtime audio chunk ($consecutiveSendErrors)", e)
+                    if (consecutiveSendErrors >= 6) {
+                        callbacks.onError("Live audio stream interrupted. Switching or tap Voice to reconnect.")
+                        stopSession(notifyDisconnect = false)
+                        break
+                    }
                 }
             }
+        }
+
+        val micStarted = audioPipeline.startMicrophoneCapture { pcmBytes ->
+            audioQueue.trySend(pcmBytes)
         }
 
         if (!micStarted) {
@@ -295,8 +388,9 @@ class ArushiLiveManager(
         val chatHistory = sanitizedHistory.map { (role, msgText) ->
             content(role) { text(msgText) }
         }
-        val primary = createFirebaseTextModel(config.textModel)
-        val fallback = createFirebaseTextModel(FALLBACK_TEXT_MODEL)
+        val primary = createFirebaseTextModel(config.textModel, includeTools = false)
+        val fallbackName = if (config.textModel == FAST_MODEL) FALLBACK_MODEL else FAST_MODEL
+        val fallback = createFirebaseTextModel(fallbackName, includeTools = false)
 
         callbacks.onLog(
             "Chat Request",
@@ -345,12 +439,12 @@ class ArushiLiveManager(
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary text model timed out; falling back to $FALLBACK_TEXT_MODEL", e)
+            Log.w(TAG, "Primary text model timed out; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary text model transient failure; falling back to $FALLBACK_TEXT_MODEL", e)
+            Log.w(TAG, "Primary text model transient failure; falling back", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
@@ -362,7 +456,7 @@ class ArushiLiveManager(
         for ((index, modelName) in candidateModels.withIndex()) {
             try {
                 val model = buildFirebaseLiveModel(modelName, config.voiceName)
-                val session = model.connect()
+                val session = withTimeout(12_000L) { model.connect() }
                 return session to modelName
             } catch (e: CancellationException) {
                 throw e
@@ -375,7 +469,7 @@ class ArushiLiveManager(
         }
 
         val userMessage = lastError?.localizedMessage
-            ?: "Could not connect to Gemini Live. Please check your connection and try again."
+            ?: "Could not connect to Gemini Live. Switch to Fast Smart Voice in Settings or try again."
         callbacks.onError(userMessage)
         return null
     }
@@ -461,6 +555,10 @@ class ArushiLiveManager(
         directApiClient.stopLiveWebSocket(notifyDisconnect = false)
         audioPipeline.stopMicrophoneCapture()
         audioPipeline.interruptPlayback()
+        outboundAudioChannel?.close()
+        outboundAudioChannel = null
+        sendAudioJob?.cancel()
+        sendAudioJob = null
         receiveJob?.cancel()
         receiveJob = null
         val sessionToClose = activeSession

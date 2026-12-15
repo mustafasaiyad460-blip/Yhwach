@@ -305,14 +305,13 @@ fun YhwachTasksSection(
 @Composable
 fun YhwachCompanionSection(
     uiState: ArushiUiState,
+    mouthAmplitudeFlow: kotlinx.coroutines.flow.StateFlow<Float>,
     onToggleVoice: () -> Unit,
     onToggleMute: () -> Unit,
     onInterrupt: () -> Unit,
     onTestSpeaker: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val activeEnergy = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel)
-
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = ObsidianPanel.copy(alpha = 0.84f),
@@ -335,14 +334,19 @@ fun YhwachCompanionSection(
                     .border(1.5.dp, ImperialGoldBright, CircleShape)
                     .clickable(onClick = onToggleVoice)
             ) {
-                AlmightyEyeEmblem(pulseIntensity = activeEnergy, modifier = Modifier.size(116.dp))
+                AlmightyEyeEmblem(
+                    isActive = uiState.isSessionActive || uiState.assistantState == AssistantState.SPEAKING,
+                    energyFlow = mouthAmplitudeFlow,
+                    modifier = Modifier.size(116.dp)
+                )
             }
 
             Text(
                 text = when (uiState.assistantState) {
-                    AssistantState.IDLE -> "Tap the Almighty Eye or Voice On to summon real-time conversation"
+                    AssistantState.IDLE -> "Tap the Almighty Eye or Mic to start fast hands-free conversation"
                     AssistantState.CONNECTING -> stringResource(R.string.state_connecting)
-                    AssistantState.LISTENING -> if (uiState.isMicMuted) "Microphone muted" else "Yhwach is listening…"
+                    AssistantState.LISTENING -> if (uiState.isMicMuted) "Microphone muted" else if (uiState.isSpeechDetected) stringResource(R.string.state_hearing_speech) else "Yhwach is listening — speak now…"
+                    AssistantState.THINKING -> stringResource(R.string.state_thinking)
                     AssistantState.SPEAKING -> stringResource(R.string.state_speaking)
                     AssistantState.ERROR -> uiState.errorMessage ?: stringResource(R.string.state_error)
                 },
@@ -392,6 +396,7 @@ fun YhwachCompanionSection(
 fun YhwachSettingsSection(
     uiState: ArushiUiState,
     onUpdateApiMode: (GeminiApiMode) -> Unit,
+    onUpdateVoiceMode: (com.example.model.VoiceEngineMode) -> Unit,
     onSaveCustomApiKey: (String) -> Unit,
     onClearCustomApiKey: () -> Unit,
     onTestCustomApiKey: (String) -> Unit,
@@ -449,6 +454,24 @@ fun YhwachSettingsSection(
                                 selected = uiState.apiConfig.mode == GeminiApiMode.CUSTOM_GEMINI_API_KEY,
                                 testTag = "gemini_mode_custom_button",
                                 onClick = { onUpdateApiMode(GeminiApiMode.CUSTOM_GEMINI_API_KEY) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        Text("Mic Voice Engine", style = MaterialTheme.typography.labelSmall, color = TextMutedSilver)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ModeOptionPill(
+                                label = stringResource(R.string.voice_mode_smart),
+                                selected = uiState.apiConfig.voiceMode == com.example.model.VoiceEngineMode.SMART_VOICE_FAST,
+                                testTag = "voice_mode_smart_button",
+                                onClick = { onUpdateVoiceMode(com.example.model.VoiceEngineMode.SMART_VOICE_FAST) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            ModeOptionPill(
+                                label = stringResource(R.string.voice_mode_live),
+                                selected = uiState.apiConfig.voiceMode == com.example.model.VoiceEngineMode.GEMINI_LIVE_STREAM,
+                                testTag = "voice_mode_live_button",
+                                onClick = { onUpdateVoiceMode(com.example.model.VoiceEngineMode.GEMINI_LIVE_STREAM) },
                                 modifier = Modifier.weight(1f)
                             )
                         }

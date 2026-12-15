@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.GraphicEq
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -80,6 +82,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.model.ArushiUiState
 import com.example.model.AssistantState
+import com.example.model.VoiceEngineMode
 import com.example.model.YhwachSection
 import com.example.ui.components.AlmightyEyeEmblem
 import com.example.ui.components.MyPersonalityCard
@@ -109,6 +112,7 @@ import com.example.ui.theme.SpeakingAmber
 import com.example.ui.theme.TextGoldLight
 import com.example.ui.theme.TextMutedSilver
 import com.example.ui.theme.TextWarmWhite
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 @Composable
@@ -192,6 +196,8 @@ fun ArushiScreen(
             ) {
                 YhwachSidebarContent(
                     uiState = uiState,
+                    mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
+                    micLevelFlow = viewModel.micLevelFlow,
                     onSelectSection = { section ->
                         viewModel.selectSection(section)
                         coroutineScope.launch { drawerState.close() }
@@ -209,11 +215,12 @@ fun ArushiScreen(
                 .fillMaxSize()
                 .background(ObsidianVoid)
         ) {
-            // Untouched Yhwach Hero Portrait with real-time downward lower-lip & natural eyelash blink overlay
+            // Static untouched Yhwach portrait + zero-lag isolated facial overlay canvas
             YhwachAnimatedPortraitBackdrop(
                 assistantState = uiState.assistantState,
-                mouthAmplitude = uiState.effectiveMouthAmplitude,
-                micEnergy = uiState.micLevel,
+                isTestingAnimation = uiState.isTestingAnimation,
+                mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
+                micLevelFlow = viewModel.micLevelFlow,
                 blinkPulseCounter = uiState.animationTestBlinkPulse
             )
 
@@ -232,6 +239,8 @@ fun ArushiScreen(
                     ) {
                         YhwachSidebarContent(
                             uiState = uiState,
+                            mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
+                            micLevelFlow = viewModel.micLevelFlow,
                             onSelectSection = viewModel::selectSection,
                             onToggleVoice = onToggleVoice,
                             modifier = Modifier.width(228.dp)
@@ -265,13 +274,14 @@ fun ArushiScreen(
                                             ) {
                                                 TestAnimationButton(
                                                     isTesting = uiState.isTestingAnimation,
-                                                    amplitude = uiState.effectiveMouthAmplitude,
+                                                    amplitudeFlow = viewModel.mouthAmplitudeFlow,
                                                     onClick = viewModel::runOfflineAnimationTest
                                                 )
                                                 Spacer(modifier = Modifier.height(8.dp))
                                                 LiveVoiceBanner(
                                                     uiState = uiState,
                                                     onRetry = onToggleVoice,
+                                                    onSendVoiceNow = viewModel::flushVoiceCaptureNow,
                                                     onInterrupt = viewModel::interruptYhwach,
                                                     onGrantContacts = {
                                                         contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
@@ -307,6 +317,7 @@ fun ArushiScreen(
                                     )
                                     YhwachSection.COMPANION -> YhwachCompanionSection(
                                         uiState = uiState,
+                                        mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
                                         onToggleVoice = onToggleVoice,
                                         onToggleMute = viewModel::toggleMute,
                                         onInterrupt = viewModel::interruptYhwach,
@@ -315,6 +326,7 @@ fun ArushiScreen(
                                     YhwachSection.SETTINGS -> YhwachSettingsSection(
                                         uiState = uiState,
                                         onUpdateApiMode = viewModel::updateApiMode,
+                                        onUpdateVoiceMode = viewModel::updateVoiceMode,
                                         onSaveCustomApiKey = viewModel::saveCustomApiKey,
                                         onClearCustomApiKey = viewModel::clearCustomApiKey,
                                         onTestCustomApiKey = viewModel::testCustomApiKey,
@@ -336,6 +348,8 @@ fun ArushiScreen(
 
                             YhwachBottomInputBar(
                                 uiState = uiState,
+                                mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
+                                micLevelFlow = viewModel.micLevelFlow,
                                 onDraftChange = viewModel::updateInputDraft,
                                 onSendMessage = {
                                     viewModel.sendTypedMessage(
@@ -353,6 +367,7 @@ fun ArushiScreen(
                     ) {
                         MobileYhwachTopBar(
                             uiState = uiState,
+                            mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
                             onOpenMenu = { coroutineScope.launch { drawerState.open() } },
                             onOpenSettings = { viewModel.selectSection(YhwachSection.SETTINGS) }
                         )
@@ -375,10 +390,9 @@ fun ArushiScreen(
                                     ) {
                                         Spacer(modifier = Modifier.weight(1f))
 
-                                        // Small offline "Test Animation" button directly below the avatar
                                         TestAnimationButton(
                                             isTesting = uiState.isTestingAnimation,
-                                            amplitude = uiState.effectiveMouthAmplitude,
+                                            amplitudeFlow = viewModel.mouthAmplitudeFlow,
                                             onClick = viewModel::runOfflineAnimationTest
                                         )
 
@@ -387,6 +401,7 @@ fun ArushiScreen(
                                         LiveVoiceBanner(
                                             uiState = uiState,
                                             onRetry = onToggleVoice,
+                                            onSendVoiceNow = viewModel::flushVoiceCaptureNow,
                                             onInterrupt = viewModel::interruptYhwach,
                                             onGrantContacts = {
                                                 contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
@@ -418,6 +433,7 @@ fun ArushiScreen(
                                 )
                                 YhwachSection.COMPANION -> YhwachCompanionSection(
                                     uiState = uiState,
+                                    mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
                                     onToggleVoice = onToggleVoice,
                                     onToggleMute = viewModel::toggleMute,
                                     onInterrupt = viewModel::interruptYhwach,
@@ -426,6 +442,7 @@ fun ArushiScreen(
                                 YhwachSection.SETTINGS -> YhwachSettingsSection(
                                     uiState = uiState,
                                     onUpdateApiMode = viewModel::updateApiMode,
+                                    onUpdateVoiceMode = viewModel::updateVoiceMode,
                                     onSaveCustomApiKey = viewModel::saveCustomApiKey,
                                     onClearCustomApiKey = viewModel::clearCustomApiKey,
                                     onTestCustomApiKey = viewModel::testCustomApiKey,
@@ -447,6 +464,8 @@ fun ArushiScreen(
 
                         YhwachBottomInputBar(
                             uiState = uiState,
+                            mouthAmplitudeFlow = viewModel.mouthAmplitudeFlow,
+                            micLevelFlow = viewModel.micLevelFlow,
                             onDraftChange = viewModel::updateInputDraft,
                             onSendMessage = {
                                 viewModel.sendTypedMessage(
@@ -465,6 +484,7 @@ fun ArushiScreen(
 @Composable
 private fun MobileYhwachTopBar(
     uiState: ArushiUiState,
+    mouthAmplitudeFlow: StateFlow<Float>,
     onOpenMenu: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -472,6 +492,7 @@ private fun MobileYhwachTopBar(
         AssistantState.IDLE -> OnlineEmerald
         AssistantState.CONNECTING -> ImperialGold
         AssistantState.LISTENING -> ListeningGold
+        AssistantState.THINKING -> ImperialGoldBright
         AssistantState.SPEAKING -> SpeakingAmber
         AssistantState.ERROR -> ErrorCrimson
     }
@@ -496,7 +517,8 @@ private fun MobileYhwachTopBar(
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AlmightyEyeEmblem(
-                pulseIntensity = maxOf(uiState.effectiveMouthAmplitude, uiState.micLevel),
+                isActive = uiState.isSessionActive || uiState.assistantState == AssistantState.SPEAKING,
+                energyFlow = mouthAmplitudeFlow,
                 modifier = Modifier.size(38.dp)
             )
             Column(horizontalAlignment = Alignment.Start) {
@@ -612,6 +634,7 @@ private fun MobilePersonalityStrip() {
 private fun LiveVoiceBanner(
     uiState: ArushiUiState,
     onRetry: () -> Unit,
+    onSendVoiceNow: () -> Unit,
     onInterrupt: () -> Unit,
     onGrantContacts: () -> Unit
 ) {
@@ -622,6 +645,7 @@ private fun LiveVoiceBanner(
     ) {
         val showVoiceStatus = uiState.isSessionActive ||
             uiState.assistantState == AssistantState.CONNECTING ||
+            uiState.assistantState == AssistantState.THINKING ||
             uiState.assistantState == AssistantState.SPEAKING ||
             uiState.liveCaption.isNotBlank()
 
@@ -629,6 +653,7 @@ private fun LiveVoiceBanner(
             val borderTint = when (uiState.assistantState) {
                 AssistantState.ERROR -> ErrorCrimson
                 AssistantState.SPEAKING -> SpeakingAmber
+                AssistantState.LISTENING -> if (uiState.isSpeechDetected) OnlineEmerald else ListeningGold
                 else -> ImperialGoldBright
             }
             Surface(
@@ -640,21 +665,34 @@ private fun LiveVoiceBanner(
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = when (uiState.assistantState) {
-                            AssistantState.IDLE -> "Yhwach"
-                            AssistantState.CONNECTING -> stringResource(R.string.state_connecting)
-                            AssistantState.LISTENING -> if (uiState.isMicMuted) stringResource(R.string.muted_badge) else stringResource(R.string.state_listening)
-                            AssistantState.SPEAKING -> stringResource(R.string.state_speaking)
-                            AssistantState.ERROR -> stringResource(R.string.state_error)
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = borderTint,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.testTag("assistant_state_text")
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (uiState.assistantState == AssistantState.THINKING || uiState.assistantState == AssistantState.CONNECTING) {
+                            CircularProgressIndicator(color = borderTint, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                        }
+                        Text(
+                            text = when (uiState.assistantState) {
+                                AssistantState.IDLE -> "Yhwach"
+                                AssistantState.CONNECTING -> stringResource(R.string.state_connecting)
+                                AssistantState.LISTENING -> when {
+                                    uiState.isMicMuted -> stringResource(R.string.muted_badge)
+                                    uiState.isSpeechDetected -> stringResource(R.string.state_hearing_speech)
+                                    else -> "Listening — speak now…"
+                                }
+                                AssistantState.THINKING -> stringResource(R.string.state_thinking)
+                                AssistantState.SPEAKING -> stringResource(R.string.state_speaking)
+                                AssistantState.ERROR -> stringResource(R.string.state_error)
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = borderTint,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.testTag("assistant_state_text")
+                        )
+                    }
 
                     if (uiState.liveCaption.isNotBlank()) {
                         Text(
@@ -665,6 +703,25 @@ private fun LiveVoiceBanner(
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+
+                    // Instant "Send Now" pill during Smart Voice listening (great for noisy rooms!)
+                    if (uiState.assistantState == AssistantState.LISTENING &&
+                        uiState.apiConfig.voiceMode == VoiceEngineMode.SMART_VOICE_FAST &&
+                        !uiState.isMicMuted
+                    ) {
+                        FilledTonalButton(
+                            onClick = onSendVoiceNow,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = ObsidianElevated,
+                                contentColor = ImperialGoldBright
+                            ),
+                            modifier = Modifier.testTag("send_voice_now_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.action_send_voice_now))
+                        }
                     }
 
                     if (uiState.assistantState == AssistantState.SPEAKING) {

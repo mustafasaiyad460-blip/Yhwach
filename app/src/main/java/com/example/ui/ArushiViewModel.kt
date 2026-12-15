@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,14 +21,18 @@ import com.example.model.GeminiApiConfig
 import com.example.model.GeminiApiMode
 import com.example.model.LogSeverity
 import com.example.model.TaskItem
+import com.example.model.VoiceEngineMode
 import com.example.model.YhwachSection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -40,12 +45,13 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 private const val TAG = "YhwachViewModel"
-private const val MAX_LOG_ENTRIES = 120
+private const val MAX_LOG_ENTRIES = 80
 private const val ANIMATION_TEST_DURATION_MS = 3_000L
+private const val TELEMETRY_UI_THROTTLE_MS = 900L
 
 class ArushiViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val chatTimeFormat = SimpleDateFormat("HH:mm", Locale.US)
     private val idCounter = AtomicLong(1L)
 
@@ -56,9 +62,9 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         ArushiUiState(
             apiConfig = initialApiConfig,
             telemetry = com.example.model.AudioTelemetry(
-                activeModel = initialApiConfig.liveModel,
+                activeModel = initialApiConfig.textModel,
                 activeProvider = providerDisplayName(initialApiConfig.mode),
-                activeVoiceSource = "Gemini TTS (${initialApiConfig.voiceName})"
+                activeVoiceSource = "Deep Voice (${initialApiConfig.voiceName})"
             )
         )
     )
@@ -72,9 +78,17 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
 
     private var sessionJob: Job? = null
     private var textJob: Job? = null
+    private var smartVoiceTurnJob: Job? = null
+    private var resumeListeningJob: Job? = null
     private var keyTestJob: Job? = null
     private var feedbackDismissJob: Job? = null
     private var animationTestJob: Job? = null
+
+    private var lastTelemetryPushMs = 0L
+    private var pendingChunksSent = 0L
+    private var pendingChunksReceived = 0L
+
+    private val _simulatedSpeechLevel = MutableStateFlow(0f)
 
     private val liveCallbacks = object : LiveSessionCallbacks {
         override fun onModelConnected(modelName: String, providerLabel: String) {
@@ -97,6 +111,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                     assistantState = if (reason != null) AssistantState.ERROR else AssistantState.IDLE,
                     isSessionActive = false,
                     isMicMuted = false,
+                    isSpeechDetected = false,
                     liveCaption = "",
                     errorMessage = reason
                 )
@@ -108,6 +123,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 state.copy(
                     assistantState = AssistantState.ERROR,
                     isSessionActive = false,
+                    isSpeechDetected = false,
                     errorMessage = message
                 )
             }
@@ -144,21 +160,13 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onAudioChunkSent(totalSent: Long) {
-            _uiState.update { state ->
-                state.copy(telemetry = state.telemetry.copy(chunksSent = totalSent))
-            }
+            pendingChunksSent = totalSent
+            maybeFlushTelemetryToUi()
         }
 
         override fun onAudioChunkReceived(totalReceived: Long, mimeType: String, sampleRateHz: Int) {
-            _uiState.update { state ->
-                state.copy(
-                    telemetry = state.telemetry.copy(
-                        chunksReceived = totalReceived,
-                        outputMimeType = mimeType,
-                        outputSampleRateHz = sampleRateHz
-                    )
-                )
-            }
+            pendingChunksReceived = totalReceived
+            maybeFlushTelemetryToUi(mimeType = mimeType, sampleRateHz = sampleRateHz)
         }
 
         override fun onActionFeedback(feedback: DeviceActionFeedback, requiresContactsPermission: Boolean) {
@@ -170,7 +178,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             }
             feedbackDismissJob?.cancel()
             feedbackDismissJob = viewModelScope.launch {
-                delay(6_000L)
+                delay(5_500L)
                 _uiState.update { state ->
                     if (state.actionFeedback?.timestampMs == feedback.timestampMs) {
                         state.copy(actionFeedback = null)
@@ -201,31 +209,57 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { state ->
                 state.copy(telemetry = state.telemetry.copy(activeVoiceSource = source))
             }
+        },
+        onFallbackUtteranceFinished = {
+            scheduleResumeSmartListeningIfActive()
         }
     )
 
+    /**
+     * Dedicated high-frequency audio level flows kept OUT of ArushiUiState so root UI never lags.
+     */
+    val micLevelFlow: StateFlow<Float> = audioPipeline.micLevel
+
+    val mouthAmplitudeFlow: StateFlow<Float> = combine(
+        audioPipeline.outputAudioLevel,
+        voiceEngine.fallbackSpeechLevel,
+        _simulatedSpeechLevel
+    ) { pcmOut, ttsOut, simOut ->
+        maxOf(pcmOut, ttsOut, simOut).coerceIn(0f, 1f)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0f)
+
     init {
-        observeAudioStreams()
+        observeLowFrequencyAudioState()
     }
 
-    private fun observeAudioStreams() {
-        viewModelScope.launch {
-            audioPipeline.micLevel.collect { level ->
-                _uiState.update { it.copy(micLevel = level) }
-            }
+    private fun maybeFlushTelemetryToUi(mimeType: String? = null, sampleRateHz: Int? = null) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastTelemetryPushMs < TELEMETRY_UI_THROTTLE_MS) return
+        lastTelemetryPushMs = now
+        _uiState.update { state ->
+            state.copy(
+                telemetry = state.telemetry.copy(
+                    chunksSent = pendingChunksSent,
+                    chunksReceived = pendingChunksReceived,
+                    outputMimeType = mimeType ?: state.telemetry.outputMimeType,
+                    outputSampleRateHz = sampleRateHz ?: state.telemetry.outputSampleRateHz
+                )
+            )
         }
+    }
+
+    private fun observeLowFrequencyAudioState() {
         viewModelScope.launch {
-            audioPipeline.outputAudioLevel.collect { level ->
-                _uiState.update { it.copy(outputAudioLevel = level) }
-            }
-        }
-        viewModelScope.launch {
+            var wasPlayingPcm = false
             audioPipeline.isPlayingAudio.collect { playing ->
+                val justFinishedPcm = wasPlayingPcm && !playing
+                wasPlayingPcm = playing
                 _uiState.update { state ->
                     val nextAssistantState = when {
                         state.isSpeakerTesting -> state.assistantState
                         playing -> AssistantState.SPEAKING
                         state.isTtsSpeaking -> AssistantState.SPEAKING
+                        state.assistantState == AssistantState.THINKING -> AssistantState.THINKING
                         state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.LISTENING
                         !state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.IDLE
                         else -> state.assistantState
@@ -235,6 +269,9 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                         isSpeakerTesting = if (!playing) false else state.isSpeakerTesting
                     )
                 }
+                if (justFinishedPcm && !_uiState.value.isSpeakerTesting) {
+                    scheduleResumeSmartListeningIfActive()
+                }
             }
         }
         viewModelScope.launch {
@@ -242,17 +279,13 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { state ->
                     val nextState = when {
                         speaking -> AssistantState.SPEAKING
+                        state.assistantState == AssistantState.THINKING -> AssistantState.THINKING
                         state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.LISTENING
                         !state.isSessionActive && state.assistantState == AssistantState.SPEAKING -> AssistantState.IDLE
                         else -> state.assistantState
                     }
                     state.copy(isTtsSpeaking = speaking, assistantState = nextState)
                 }
-            }
-        }
-        viewModelScope.launch {
-            voiceEngine.fallbackSpeechLevel.collect { level ->
-                _uiState.update { it.copy(ttsSpeechLevel = level) }
             }
         }
         viewModelScope.launch {
@@ -264,8 +297,12 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             audioPipeline.chunksPlayed.collect { played ->
-                _uiState.update { state ->
-                    state.copy(telemetry = state.telemetry.copy(chunksPlayed = played))
+                val now = SystemClock.elapsedRealtime()
+                if (played <= 2L || now - lastTelemetryPushMs >= TELEMETRY_UI_THROTTLE_MS) {
+                    lastTelemetryPushMs = now
+                    _uiState.update { state ->
+                        state.copy(telemetry = state.telemetry.copy(chunksPlayed = played))
+                    }
                 }
             }
         }
@@ -295,7 +332,8 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     fun runOfflineAnimationTest() {
         if (_uiState.value.isTestingAnimation) {
             animationTestJob?.cancel()
-            _uiState.update { it.copy(isTestingAnimation = false, simulatedSpeechLevel = 0f) }
+            _simulatedSpeechLevel.value = 0f
+            _uiState.update { it.copy(isTestingAnimation = false) }
             return
         }
 
@@ -311,19 +349,19 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             try {
-                val startMs = System.currentTimeMillis()
+                val startMs = SystemClock.elapsedRealtime()
                 var secondBlinkTriggered = false
                 while (isActive) {
-                    val elapsed = System.currentTimeMillis() - startMs
+                    val elapsed = SystemClock.elapsedRealtime() - startMs
                     if (elapsed >= ANIMATION_TEST_DURATION_MS) break
 
-                    if (!secondBlinkTriggered && elapsed >= 1_750L) {
+                    if (!secondBlinkTriggered && elapsed >= 1_700L) {
                         secondBlinkTriggered = true
                         _uiState.update { it.copy(animationTestBlinkPulse = it.animationTestBlinkPulse + 1) }
                     }
 
                     val t = elapsed / 1000.0
-                    val pauseEnvelope = if (t in 1.35..1.62) 0.12 else 1.0
+                    val pauseEnvelope = if (t in 1.35..1.60) 0.12 else 1.0
                     val fadeEnvelope = when {
                         t < 0.15 -> t / 0.15
                         t > 2.75 -> ((3.0 - t) / 0.25).coerceAtLeast(0.0)
@@ -331,15 +369,16 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     val syllableWave =
                         0.45 * abs(sin(2.0 * PI * 2.1 * t)) +
-                        0.35 * abs(sin(2.0 * PI * 4.7 * t + 0.6)) +
-                        0.20 * abs(sin(2.0 * PI * 7.3 * t + 1.4))
+                            0.35 * abs(sin(2.0 * PI * 4.7 * t + 0.6)) +
+                            0.20 * abs(sin(2.0 * PI * 7.3 * t + 1.4))
                     val amplitude = (syllableWave * pauseEnvelope * fadeEnvelope).toFloat().coerceIn(0f, 1f)
 
-                    _uiState.update { it.copy(simulatedSpeechLevel = amplitude) }
-                    delay(20L)
+                    _simulatedSpeechLevel.value = amplitude
+                    delay(32L)
                 }
             } finally {
-                _uiState.update { it.copy(isTestingAnimation = false, simulatedSpeechLevel = 0f) }
+                _simulatedSpeechLevel.value = 0f
+                _uiState.update { it.copy(isTestingAnimation = false) }
             }
         }
     }
@@ -353,6 +392,22 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                 apiKeyTestState = ApiKeyTestState.Idle,
                 errorMessage = null,
                 telemetry = state.telemetry.copy(activeProvider = providerDisplayName(mode))
+            )
+        }
+    }
+
+    fun updateVoiceMode(voiceMode: VoiceEngineMode) {
+        val updated = _uiState.value.apiConfig.copy(voiceMode = voiceMode)
+        apiPrefs.save(updated)
+        val wasActive = _uiState.value.isSessionActive
+        if (wasActive) stopLiveSession()
+        _uiState.update { state ->
+            state.copy(
+                apiConfig = updated,
+                errorMessage = null,
+                telemetry = state.telemetry.copy(
+                    activeModel = if (voiceMode == VoiceEngineMode.SMART_VOICE_FAST) updated.textModel else updated.liveModel
+                )
             )
         }
     }
@@ -402,14 +457,16 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     fun selectTextModel(model: String) {
         val updated = _uiState.value.apiConfig.copy(textModel = model)
         apiPrefs.save(updated)
-        _uiState.update { it.copy(apiConfig = updated) }
+        _uiState.update { state ->
+            state.copy(apiConfig = updated, telemetry = state.telemetry.copy(activeModel = model))
+        }
     }
 
     fun selectVoiceName(voice: String) {
         val updated = _uiState.value.apiConfig.copy(voiceName = voice)
         apiPrefs.save(updated)
         _uiState.update { state ->
-            state.copy(apiConfig = updated, telemetry = state.telemetry.copy(activeVoiceSource = "Gemini TTS ($voice)"))
+            state.copy(apiConfig = updated, telemetry = state.telemetry.copy(activeVoiceSource = "Deep Voice ($voice)"))
         }
     }
 
@@ -430,7 +487,6 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         val text = (explicitText ?: _uiState.value.inputDraft).trim()
         if (text.isEmpty() || _uiState.value.isSendingText) return
 
-        // Prime native audio output graph immediately on user click
         audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
         voiceEngine.stop()
 
@@ -456,7 +512,7 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
 
         textJob?.cancel()
         textJob = viewModelScope.launch {
-            if (_uiState.value.isSessionActive) {
+            if (_uiState.value.isSessionActive && configSnapshot.voiceMode == VoiceEngineMode.GEMINI_LIVE_STREAM) {
                 val sent = liveManager.sendTextToLiveSession(text)
                 if (sent) return@launch
             }
@@ -469,46 +525,13 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
                     history = historySnapshot,
                     userMessage = text,
                     onDelta = { partial ->
-                        _uiState.update { state ->
-                            val existingIndex = state.messages.indexOfFirst { it.id == replyId }
-                            val updatedList = if (existingIndex >= 0) {
-                                state.messages.toMutableList().apply {
-                                    this[existingIndex] = this[existingIndex].copy(text = partial)
-                                }
-                            } else {
-                                state.messages + ChatMessage(
-                                    id = replyId,
-                                    isUser = false,
-                                    text = partial,
-                                    isVoice = false,
-                                    timestampLabel = chatTimeFormat.format(Date())
-                                )
-                            }
-                            state.copy(messages = updatedList, liveCaption = partial)
-                        }
+                        upsertAssistantMessage(replyId, partial, isVoice = false)
                     }
                 )
                 if (finalReply.isBlank()) {
                     _uiState.update { it.copy(errorMessage = "Gemini returned an empty response. Please try again.") }
                 } else {
-                    _uiState.update { state ->
-                        val existingIndex = state.messages.indexOfFirst { it.id == replyId }
-                        val updatedList = if (existingIndex >= 0) {
-                            state.messages.toMutableList().apply {
-                                this[existingIndex] = this[existingIndex].copy(text = finalReply)
-                            }
-                        } else {
-                            state.messages + ChatMessage(
-                                id = replyId,
-                                isUser = false,
-                                text = finalReply,
-                                isVoice = false,
-                                timestampLabel = chatTimeFormat.format(Date())
-                            )
-                        }
-                        state.copy(messages = updatedList, liveCaption = finalReply, errorMessage = null)
-                    }
-                    // Speak reply asynchronously via Yuhaba's deep Algenib voice (with deep Android TTS fallback)
+                    upsertAssistantMessage(replyId, finalReply, isVoice = false)
                     voiceEngine.speakReply(finalReply, configSnapshot)
                 }
             } catch (e: TimeoutCancellationException) {
@@ -525,6 +548,26 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 _uiState.update { it.copy(isSendingText = false) }
             }
+        }
+    }
+
+    private fun upsertAssistantMessage(replyId: Long, text: String, isVoice: Boolean) {
+        _uiState.update { state ->
+            val existingIndex = state.messages.indexOfFirst { it.id == replyId }
+            val updatedList = if (existingIndex >= 0) {
+                state.messages.toMutableList().apply {
+                    this[existingIndex] = this[existingIndex].copy(text = text)
+                }
+            } else {
+                state.messages + ChatMessage(
+                    id = replyId,
+                    isUser = false,
+                    text = text,
+                    isVoice = isVoice,
+                    timestampLabel = chatTimeFormat.format(Date())
+                )
+            }
+            state.copy(messages = updatedList, liveCaption = text, errorMessage = null)
         }
     }
 
@@ -589,22 +632,32 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.assistantState == AssistantState.CONNECTING) return
         audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
         voiceEngine.stop()
+        audioPipeline.interruptPlayback()
+        resumeListeningJob?.cancel()
+        smartVoiceTurnJob?.cancel()
 
         val activeConfig = _uiState.value.apiConfig
+        audioPipeline.setMuted(false)
+
+        if (activeConfig.voiceMode == VoiceEngineMode.SMART_VOICE_FAST) {
+            startSmartVoiceSession(activeConfig)
+            return
+        }
+
         _uiState.update {
             it.copy(
                 assistantState = AssistantState.CONNECTING,
                 errorMessage = null,
                 liveCaption = "",
-                isMicMuted = false
+                isMicMuted = false,
+                isSpeechDetected = false
             )
         }
-        audioPipeline.setMuted(false)
 
         sessionJob?.cancel()
         sessionJob = viewModelScope.launch {
             try {
-                liveManager.startSession(activeConfig)
+                liveManager.startLiveStreamSession(activeConfig)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -619,8 +672,168 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun startSmartVoiceSession(config: GeminiApiConfig) {
+        _uiState.update { state ->
+            state.copy(
+                isSessionActive = true,
+                assistantState = AssistantState.LISTENING,
+                isMicMuted = false,
+                isSpeechDetected = false,
+                errorMessage = null,
+                telemetry = state.telemetry.copy(
+                    activeModel = "gemini-3.5-flash-lite",
+                    activeProvider = "${providerDisplayName(config.mode)} (Fast Voice)"
+                )
+            )
+        }
+        startSmartVoiceListeningTurn()
+    }
+
+    private fun startSmartVoiceListeningTurn() {
+        if (!_uiState.value.isSessionActive) return
+        if (_uiState.value.apiConfig.voiceMode != VoiceEngineMode.SMART_VOICE_FAST) return
+
+        _uiState.update {
+            it.copy(
+                assistantState = AssistantState.LISTENING,
+                isSpeechDetected = false
+            )
+        }
+
+        val started = audioPipeline.startUtteranceCapture(
+            onSpeechDetectedChanged = { detected ->
+                _uiState.update { state ->
+                    if (state.isSpeechDetected == detected) state else state.copy(isSpeechDetected = detected)
+                }
+            },
+            onUtteranceCaptured = { wavBytes ->
+                processCapturedVoiceUtterance(wavBytes)
+            },
+            onCaptureError = { err ->
+                _uiState.update {
+                    it.copy(
+                        assistantState = AssistantState.ERROR,
+                        isSessionActive = false,
+                        isSpeechDetected = false,
+                        errorMessage = err
+                    )
+                }
+            }
+        )
+
+        if (!started) {
+            _uiState.update {
+                it.copy(
+                    assistantState = AssistantState.ERROR,
+                    isSessionActive = false,
+                    isSpeechDetected = false,
+                    errorMessage = "Unable to open microphone. Check microphone permission and try again."
+                )
+            }
+        }
+    }
+
+    /**
+     * Allows the user to tap "Send Now" while speaking to send their recorded audio immediately
+     * without waiting for silence detection (helpful in noisy environments).
+     */
+    fun flushVoiceCaptureNow() {
+        if (_uiState.value.isSessionActive && _uiState.value.assistantState == AssistantState.LISTENING) {
+            audioPipeline.flushCurrentUtteranceNow()
+        }
+    }
+
+    private fun processCapturedVoiceUtterance(wavBytes: ByteArray) {
+        smartVoiceTurnJob?.cancel()
+        smartVoiceTurnJob = viewModelScope.launch {
+            val configSnapshot = _uiState.value.apiConfig
+            val historySnapshot = _uiState.value.messages
+            val now = chatTimeFormat.format(Date())
+
+            val userVoicePlaceholder = ChatMessage(
+                id = idCounter.incrementAndGet(),
+                isUser = true,
+                text = "Voice message",
+                isVoice = true,
+                timestampLabel = now
+            )
+            val replyId = idCounter.incrementAndGet()
+
+            _uiState.update { state ->
+                state.copy(
+                    assistantState = AssistantState.THINKING,
+                    isSpeechDetected = false,
+                    errorMessage = null,
+                    messages = state.messages + userVoicePlaceholder
+                )
+            }
+
+            try {
+                val reply = liveManager.sendVoiceAudioTurn(
+                    config = configSnapshot,
+                    history = historySnapshot,
+                    wavBytes = wavBytes,
+                    onDelta = { partial ->
+                        upsertAssistantMessage(replyId, partial, isVoice = true)
+                    }
+                )
+
+                if (reply.isBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            errorMessage = "Could not hear clear speech. Please speak clearly and try again."
+                        )
+                    }
+                    scheduleResumeSmartListeningIfActive()
+                } else {
+                    upsertAssistantMessage(replyId, reply, isVoice = true)
+                    _uiState.update { it.copy(assistantState = AssistantState.SPEAKING) }
+                    voiceEngine.speakReply(reply, configSnapshot)
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "Smart voice turn timed out", e)
+                appendLog("Voice Timeout", "Gemini voice request timed out", LogSeverity.ERROR)
+                _uiState.update {
+                    it.copy(errorMessage = "Voice request timed out. Check your internet connection and speak again.")
+                }
+                scheduleResumeSmartListeningIfActive()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Smart voice turn failed", e)
+                val friendlyError = formatFriendlyApiError(e, configSnapshot)
+                appendLog("Voice Error", friendlyError, LogSeverity.ERROR)
+                _uiState.update { it.copy(errorMessage = friendlyError) }
+                scheduleResumeSmartListeningIfActive(delayMs = 1_200L)
+            }
+        }
+    }
+
+    private fun scheduleResumeSmartListeningIfActive(delayMs: Long = 280L) {
+        val state = _uiState.value
+        if (!state.isSessionActive || state.apiConfig.voiceMode != VoiceEngineMode.SMART_VOICE_FAST) return
+
+        resumeListeningJob?.cancel()
+        resumeListeningJob = viewModelScope.launch {
+            delay(delayMs)
+            val latest = _uiState.value
+            if (latest.isSessionActive &&
+                latest.apiConfig.voiceMode == VoiceEngineMode.SMART_VOICE_FAST &&
+                !latest.isTtsSpeaking &&
+                !audioPipeline.isPlayingAudio.value &&
+                latest.assistantState != AssistantState.THINKING
+            ) {
+                startSmartVoiceListeningTurn()
+            }
+        }
+    }
+
     fun stopLiveSession() {
+        resumeListeningJob?.cancel()
+        smartVoiceTurnJob?.cancel()
         voiceEngine.stop()
+        audioPipeline.stopMicrophoneCapture()
+        audioPipeline.interruptPlayback()
         sessionJob?.cancel()
         sessionJob = viewModelScope.launch {
             liveManager.stopSession(notifyDisconnect = true, reason = null)
@@ -634,13 +847,19 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun interruptYhwach() {
+        resumeListeningJob?.cancel()
         voiceEngine.stop()
         audioPipeline.interruptPlayback()
+        val isSmartActive = _uiState.value.isSessionActive &&
+            _uiState.value.apiConfig.voiceMode == VoiceEngineMode.SMART_VOICE_FAST
         _uiState.update { state ->
             state.copy(
                 assistantState = if (state.isSessionActive) AssistantState.LISTENING else AssistantState.IDLE,
                 liveCaption = ""
             )
+        }
+        if (isSmartActive) {
+            scheduleResumeSmartListeningIfActive(delayMs = 150L)
         }
     }
 
@@ -674,6 +893,8 @@ class ArushiViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         animationTestJob?.cancel()
+        resumeListeningJob?.cancel()
+        smartVoiceTurnJob?.cancel()
         voiceEngine.release()
         audioPipeline.releaseAll()
     }

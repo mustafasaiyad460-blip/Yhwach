@@ -62,6 +62,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.AssistantState
 import com.example.ui.theme.ErrorCrimson
@@ -73,29 +74,129 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.TextGoldLight
 import com.example.ui.theme.TextWarmWhite
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlin.random.Random
 
 /**
- * Preserves the exact visual design of the Yhwach portrait while adding:
- * 1. Anatomically aligned downward lower-lip mouth animation (anchored strictly under the
- *    mustache, never near the nose) driven in real time by speech amplitude.
- * 2. Organic natural eyelash & eyelid blinking aligned pixel-for-pixel to Yhwach's eyes
- *    using the identical ContentScale.Crop + Alignment.TopCenter projection math.
+ * Zero-lag portrait backdrop:
+ * - Static 1MB Yhwach portrait Image + vignette NEVER recompose during speech or mic capture.
+ * - Isolated child Canvas collects mouthAmplitudeFlow for downward lower-lip animation & blinking.
+ * - Golden aura only animates when actively speaking/listening/testing (zero idle overhead).
  */
 @Composable
 fun YhwachAnimatedPortraitBackdrop(
     assistantState: AssistantState,
-    mouthAmplitude: Float,
-    micEnergy: Float,
+    isTestingAnimation: Boolean,
+    mouthAmplitudeFlow: StateFlow<Float>,
+    micLevelFlow: StateFlow<Float>,
     blinkPulseCounter: Int,
     modifier: Modifier = Modifier
 ) {
     val painter = painterResource(id = R.drawable.img_yhwach_portrait)
+    val intrinsic = painter.intrinsicSize
+    val imgW = if (intrinsic.width.isFinite() && intrinsic.width > 0f) intrinsic.width else 1024f
+    val imgH = if (intrinsic.height.isFinite() && intrinsic.height > 0f) intrinsic.height else 800f
 
+    Box(modifier = modifier.fillMaxSize()) {
+        // 1. Static untouched Yhwach hero portrait — skips recomposition 100% of the time
+        Image(
+            painter = painter,
+            contentDescription = stringResource(R.string.cd_yhwach_portrait),
+            contentScale = ContentScale.Crop,
+            alignment = Alignment.TopCenter,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // 2. Isolated facial overlay canvas (downward lower lip + natural eyelash blinks)
+        YhwachFacialOverlayCanvas(
+            imgW = imgW,
+            imgH = imgH,
+            mouthAmplitudeFlow = mouthAmplitudeFlow,
+            blinkPulseCounter = blinkPulseCounter
+        )
+
+        // 3. Reactive golden aura ONLY while active (zero idle animation frames!)
+        val showAura = isTestingAnimation ||
+            assistantState == AssistantState.SPEAKING ||
+            assistantState == AssistantState.LISTENING ||
+            assistantState == AssistantState.THINKING
+
+        if (showAura) {
+            YhwachReactiveAuraLayer(
+                mouthAmplitudeFlow = mouthAmplitudeFlow,
+                micLevelFlow = micLevelFlow
+            )
+        }
+
+        // 4. Static obsidian cinematic vignette — skips recomposition 100% of the time
+        StaticObsidianVignette()
+    }
+}
+
+@Composable
+private fun StaticObsidianVignette() {
+    val vignetteBrush = remember {
+        Brush.verticalGradient(
+            0.0f to ObsidianVoid.copy(alpha = 0.70f),
+            0.22f to Color.Transparent,
+            0.55f to ObsidianVoid.copy(alpha = 0.16f),
+            0.82f to ObsidianVoid.copy(alpha = 0.78f),
+            1.0f to ObsidianVoid.copy(alpha = 0.94f)
+        )
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(vignetteBrush)
+    )
+}
+
+@Composable
+private fun YhwachReactiveAuraLayer(
+    mouthAmplitudeFlow: StateFlow<Float>,
+    micLevelFlow: StateFlow<Float>
+) {
+    val mouthAmp by mouthAmplitudeFlow.collectAsStateWithLifecycle()
+    val micEnergy by micLevelFlow.collectAsStateWithLifecycle()
+
+    val infinite = rememberInfiniteTransition(label = "backdropGlowActive")
+    val ambientShift by infinite.animateFloat(
+        initialValue = 0.22f,
+        targetValue = 0.40f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2600, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ambientShift"
+    )
+
+    val activeEnergy = maxOf(mouthAmp, micEnergy)
+    val auraAlpha = (ambientShift * 0.42f + activeEnergy * 0.34f).coerceIn(0.08f, 0.44f)
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    ImperialGoldGlow.copy(alpha = auraAlpha),
+                    Color.Transparent
+                )
+            )
+        )
+    }
+}
+
+@Composable
+private fun YhwachFacialOverlayCanvas(
+    imgW: Float,
+    imgH: Float,
+    mouthAmplitudeFlow: StateFlow<Float>,
+    blinkPulseCounter: Int
+) {
+    val mouthAmplitude by mouthAmplitudeFlow.collectAsStateWithLifecycle()
     val smoothMouth by animateFloatAsState(
         targetValue = mouthAmplitude.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 55, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 50, easing = FastOutSlowInEasing),
         label = "yhwachLowerLipOpen"
     )
 
@@ -104,11 +205,10 @@ fun YhwachAnimatedPortraitBackdrop(
     // Natural organic idle/speaking blink loop
     LaunchedEffect(Unit) {
         while (isActive) {
-            delay(Random.nextLong(3_200L, 5_400L))
+            delay(Random.nextLong(3_400L, 5_600L))
             blinkAnim.animateTo(1f, tween(durationMillis = 72, easing = FastOutLinearInEasing))
             delay(28L)
             blinkAnim.animateTo(0f, tween(durationMillis = 120, easing = FastOutSlowInEasing))
-            // Occasional subtle double-blink
             if (Random.nextFloat() < 0.16f) {
                 delay(160L)
                 blinkAnim.animateTo(1f, tween(durationMillis = 68, easing = FastOutLinearInEasing))
@@ -127,120 +227,51 @@ fun YhwachAnimatedPortraitBackdrop(
         }
     }
 
-    val infinite = rememberInfiniteTransition(label = "backdropGlow")
-    val ambientShift by infinite.animateFloat(
-        initialValue = 0.22f,
-        targetValue = 0.42f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(3200, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "ambientShift"
-    )
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val blink = blinkAnim.value
+        if (blink <= 0.01f && smoothMouth <= 0.025f) return@Canvas
 
-    val activeEnergy = maxOf(smoothMouth, micEnergy)
+        // Mirror Compose ContentScale.Crop + Alignment.TopCenter exactly
+        val scale = maxOf(size.width / imgW, size.height / imgH)
+        val renderedW = imgW * scale
+        val renderedH = imgH * scale
+        val offsetX = (size.width - renderedW) / 2f
+        val offsetY = 0f
 
-    Box(modifier = modifier.fillMaxSize()) {
-        // Untouched Yhwach hero portrait artwork
-        Image(
-            painter = painter,
-            contentDescription = stringResource(R.string.cd_yhwach_portrait),
-            contentScale = ContentScale.Crop,
-            alignment = Alignment.TopCenter,
-            modifier = Modifier.fillMaxSize()
+        fun mapPoint(u: Float, v: Float): Offset = Offset(
+            x = offsetX + u * renderedW,
+            y = offsetY + v * renderedH
         )
 
-        // Precision facial animation overlay: renders ZERO pixels when idle & eyes open
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val intrinsic = painter.intrinsicSize
-            val imgW = if (intrinsic.width.isFinite() && intrinsic.width > 0f) intrinsic.width else 1024f
-            val imgH = if (intrinsic.height.isFinite() && intrinsic.height > 0f) intrinsic.height else 800f
-
-            // Mirror Compose ContentScale.Crop + Alignment.TopCenter exactly
-            val scale = maxOf(size.width / imgW, size.height / imgH)
-            val renderedW = imgW * scale
-            val renderedH = imgH * scale
-            val offsetX = (size.width - renderedW) / 2f
-            val offsetY = 0f
-
-            fun mapPoint(u: Float, v: Float): Offset = Offset(
-                x = offsetX + u * renderedW,
-                y = offsetY + v * renderedH
+        if (blink > 0.01f) {
+            drawNaturalEyelidBlink(
+                center = mapPoint(0.493f, 0.172f),
+                eyeWidth = 0.062f * renderedW,
+                eyeHeight = 0.019f * renderedH,
+                tiltDegrees = 7.5f,
+                blinkProgress = blink
             )
-
-            // 1. Natural Eyelash & Eyelid Blink
-            val blink = blinkAnim.value
-            if (blink > 0.01f) {
-                // Viewer's left eye (Yhwach's right eye)
-                drawNaturalEyelidBlink(
-                    center = mapPoint(0.493f, 0.172f),
-                    eyeWidth = 0.062f * renderedW,
-                    eyeHeight = 0.019f * renderedH,
-                    tiltDegrees = 7.5f,
-                    blinkProgress = blink
-                )
-                // Viewer's right eye (Yhwach's left eye)
-                drawNaturalEyelidBlink(
-                    center = mapPoint(0.579f, 0.188f),
-                    eyeWidth = 0.044f * renderedW,
-                    eyeHeight = 0.018f * renderedH,
-                    tiltDegrees = 9.5f,
-                    blinkProgress = blink
-                )
-            }
-
-            // 2. Downward Lower-Lip Mouth Animation (anchored strictly below mustache, well below nose)
-            if (smoothMouth > 0.025f) {
-                drawDownwardLowerLipMouth(
-                    upperLipAnchor = mapPoint(0.535f, 0.278f),
-                    mouthWidth = 0.046f * renderedW,
-                    maxDropHeight = 0.028f * renderedH,
-                    tiltDegrees = 8.5f,
-                    openAmount = smoothMouth
-                )
-            }
-        }
-
-        // Subtle golden reactive aura overlay when speaking, listening, or testing animation
-        if (assistantState == AssistantState.SPEAKING ||
-            assistantState == AssistantState.LISTENING ||
-            smoothMouth > 0.05f
-        ) {
-            val auraAlpha = (ambientShift * 0.42f + activeEnergy * 0.34f).coerceIn(0.08f, 0.46f)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                ImperialGoldGlow.copy(alpha = auraAlpha),
-                                Color.Transparent
-                            )
-                        )
-                    )
+            drawNaturalEyelidBlink(
+                center = mapPoint(0.579f, 0.188f),
+                eyeWidth = 0.044f * renderedW,
+                eyeHeight = 0.018f * renderedH,
+                tiltDegrees = 9.5f,
+                blinkProgress = blink
             )
         }
 
-        // Top & bottom obsidian cinematic vignette so golden UI stays crisp and readable
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to ObsidianVoid.copy(alpha = 0.70f),
-                        0.22f to Color.Transparent,
-                        0.55f to ObsidianVoid.copy(alpha = 0.16f),
-                        0.82f to ObsidianVoid.copy(alpha = 0.78f),
-                        1.0f to ObsidianVoid.copy(alpha = 0.94f)
-                    )
-                )
-        )
+        if (smoothMouth > 0.025f) {
+            drawDownwardLowerLipMouth(
+                upperLipAnchor = mapPoint(0.535f, 0.278f),
+                mouthWidth = 0.046f * renderedW,
+                maxDropHeight = 0.028f * renderedH,
+                tiltDegrees = 8.5f,
+                openAmount = smoothMouth
+            )
+        }
     }
 }
 
-/**
- * Draws an upper eyelid sweeping cleanly downward over the eye with dark upper eyelashes.
- */
 private fun DrawScope.drawNaturalEyelidBlink(
     center: Offset,
     eyeWidth: Float,
@@ -274,7 +305,6 @@ private fun DrawScope.drawNaturalEyelidBlink(
             )
         )
 
-        // Sweeping dark eyelash curve descending with the eyelid edge
         val lashPath = Path().apply {
             moveTo(center.x - halfW * 1.04f, center.y)
             quadraticTo(center.x, lidBottomY + eyeHeight * 0.08f * blinkProgress, center.x + halfW * 1.04f, center.y)
@@ -287,10 +317,6 @@ private fun DrawScope.drawNaturalEyelidBlink(
     }
 }
 
-/**
- * Draws the mouth opening strictly DOWNWARD from the lower lip below Yhwach's mustache,
- * keeping the upper lip anchor completely stationary so the nose/mustache never deform.
- */
 private fun DrawScope.drawDownwardLowerLipMouth(
     upperLipAnchor: Offset,
     mouthWidth: Float,
@@ -306,12 +332,9 @@ private fun DrawScope.drawDownwardLowerLipMouth(
         val rightCorner = Offset(upperLipAnchor.x + halfW, upperLipAnchor.y)
         val lowerLipBottomY = upperLipAnchor.y + drop
 
-        // 1. Dark interior mouth cavity expanding strictly downward from the stationary upper lip edge
         val cavityPath = Path().apply {
             moveTo(leftCorner.x, leftCorner.y)
-            // Stationary upper lip contour right below mustache
             quadraticTo(upperLipAnchor.x, upperLipAnchor.y + drop * 0.08f, rightCorner.x, rightCorner.y)
-            // Lower lip curve dropping downward smoothly with speech amplitude
             quadraticTo(upperLipAnchor.x, lowerLipBottomY + drop * 0.32f, leftCorner.x, leftCorner.y)
             close()
         }
@@ -329,7 +352,6 @@ private fun DrawScope.drawDownwardLowerLipMouth(
             )
         )
 
-        // 2. Subtle upper teeth glint right underneath the fixed upper lip edge when mouth opens wider
         if (openAmount > 0.26f) {
             val teethAlpha = ((openAmount - 0.26f) * 0.72f).coerceIn(0f, 0.50f)
             val teethHeight = (drop * 0.24f).coerceAtMost(maxDropHeight * 0.16f)
@@ -350,7 +372,6 @@ private fun DrawScope.drawDownwardLowerLipMouth(
             )
         }
 
-        // 3. Lower lip skin rim moving downward with the jaw
         val lowerLipRim = Path().apply {
             moveTo(leftCorner.x + halfW * 0.14f, upperLipAnchor.y + drop * 0.20f)
             quadraticTo(
@@ -366,7 +387,6 @@ private fun DrawScope.drawDownwardLowerLipMouth(
             style = Stroke(width = (maxDropHeight * 0.15f).coerceAtLeast(1.8f), cap = StrokeCap.Round)
         )
 
-        // 4. Soft chin shadow just below the lowered lip
         drawOval(
             color = Color(0xFF2B1A15).copy(alpha = (0.42f * openAmount).coerceIn(0f, 0.42f)),
             topLeft = Offset(upperLipAnchor.x - halfW * 0.55f, lowerLipBottomY + drop * 0.22f),
@@ -375,9 +395,6 @@ private fun DrawScope.drawDownwardLowerLipMouth(
     }
 }
 
-/**
- * Small, clear red error banner shown immediately on any API or network failure across all tabs.
- */
 @Composable
 fun YhwachErrorBanner(
     errorMessage: String?,
@@ -437,14 +454,10 @@ fun YhwachErrorBanner(
     }
 }
 
-/**
- * Compact offline "Test Animation" button placed directly below the avatar.
- * Triggers 3 seconds of local speech amplitude + eyelash blink simulation with no API call.
- */
 @Composable
 fun TestAnimationButton(
     isTesting: Boolean,
-    amplitude: Float,
+    amplitudeFlow: StateFlow<Float>,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -468,8 +481,8 @@ fun TestAnimationButton(
         ) {
             if (isTesting) {
                 GoldenVoiceBars(
-                    energy = amplitude,
                     isActive = true,
+                    energyFlow = amplitudeFlow,
                     modifier = Modifier.size(width = 18.dp, height = 14.dp)
                 )
             } else {

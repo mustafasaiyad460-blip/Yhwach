@@ -35,25 +35,29 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 private const val TAG = "YuhabaVoiceEngine"
-private const val YUHABA_STYLE_DIRECTION = "Speak in a slow, deep, commanding, regal tone."
-private const val GEMINI_TTS_TIMEOUT_MS = 12_000L
+private const val YUHABA_STYLE_DIRECTION =
+    "Speak in a deep, resonant, commanding regal male voice at a crisp, natural conversational pace."
+private const val FIREBASE_TTS_TIMEOUT_MS = 4_000L
+private const val DIRECT_TTS_TIMEOUT_MS = 4_800L
+private const val FALLBACK_TTS_PITCH = 0.72f
+private const val FALLBACK_TTS_RATE = 1.05f
 
 /**
- * Deep regal voice synthesizer for Yuhaba (Yhwach):
- * 1. Primary: Gemini TTS (`gemini-2.5-flash-tts` / `gemini-3.1-flash-tts-preview`) with prebuilt
- *    voice `Algenib` directed with: "Speak in a slow, deep, commanding, regal tone."
- *    Decoded PCM audio routes through `AudioPipelineManager`'s real-time RMS analyzer to drive
- *    the lower-lip mouth animation in exact sync with the voice.
- * 2. Automatic Fallback: On Gemini TTS timeout or failure, seamlessly falls back to native
- *    Android `TextToSpeech` set to deep pitch (`0.6f`) and slow regal rate (`0.85f`), emitting
- *    live synchronized speech amplitude so Yuhaba still speaks audibly and animates his lower lip.
+ * Fast, responsive deep voice synthesizer for Yuhaba (Yhwach):
+ * 1. Primary: Gemini TTS (`gemini-3.1-flash-tts-preview` on Firebase AI, `gemini-2.5-flash-tts`
+ *    with `Algenib` on Custom Key) with crisp 4s timeout + automatic session circuit breaker so
+ *    unsupported TTS never causes 12-second hangs.
+ * 2. Instant Multilingual Fallback: Native Android `TextToSpeech` at crisp natural speed (1.05x)
+ *    and deep pitch (0.72x) with automatic Hindi (hi-IN) / English (en-US) script detection,
+ *    synchronized lower-lip amplitude wave, and completion callback for hands-free voice loops.
  */
 class YuhabaVoiceEngine(
     context: Context,
     private val audioPipeline: AudioPipelineManager,
     private val directClient: DirectGeminiApiClient,
     private val onLog: (stage: String, detail: String, severity: LogSeverity) -> Unit,
-    private val onVoiceSourceChanged: (String) -> Unit
+    private val onVoiceSourceChanged: (String) -> Unit,
+    private val onFallbackUtteranceFinished: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val appContext = context.applicationContext
@@ -65,9 +69,11 @@ class YuhabaVoiceEngine(
     val fallbackSpeechLevel: StateFlow<Float> = _fallbackSpeechLevel.asStateFlow()
 
     private val ttsReady = AtomicBoolean(false)
+    private val firebaseTtsCircuitOpen = AtomicBoolean(false)
     private var androidTts: TextToSpeech? = null
     private var activeSpeakJob: Job? = null
     private var fallbackAmplitudeJob: Job? = null
+
     @Volatile
     private var wordPulseBoost: Float = 0f
 
@@ -80,8 +86,12 @@ class YuhabaVoiceEngine(
             androidTts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ttsReady.set(true)
-                    configureDeepRegalTtsVoice()
-                    onLog("Voice Fallback Ready", "Android TextToSpeech ready (pitch=0.60, rate=0.85)", LogSeverity.AUDIO)
+                    configureVoiceForLocale(Locale.US)
+                    onLog(
+                        "Voice Fallback Ready",
+                        "Android TTS ready (pitch=$FALLBACK_TTS_PITCH, rate=$FALLBACK_TTS_RATE, Hindi+English)",
+                        LogSeverity.AUDIO
+                    )
                 } else {
                     ttsReady.set(false)
                 }
@@ -93,20 +103,23 @@ class YuhabaVoiceEngine(
                 }
 
                 override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                    wordPulseBoost = 0.88f
+                    wordPulseBoost = 0.85f
                 }
 
                 override fun onDone(utteranceId: String?) {
                     stopFallbackAmplitudeWave()
+                    onFallbackUtteranceFinished()
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     stopFallbackAmplitudeWave()
+                    onFallbackUtteranceFinished()
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
                     stopFallbackAmplitudeWave()
+                    onFallbackUtteranceFinished()
                 }
 
                 override fun onStop(utteranceId: String?, interrupted: Boolean) {
@@ -118,41 +131,77 @@ class YuhabaVoiceEngine(
         }
     }
 
-    private fun configureDeepRegalTtsVoice() {
+    private fun containsDevanagari(text: String): Boolean {
+        for (ch in text) {
+            if (ch in '\u0900'..'\u097F') return true
+        }
+        return false
+    }
+
+    private fun configureVoiceForLocale(targetLocale: Locale) {
         val tts = androidTts ?: return
         try {
-            tts.language = Locale.US
-            tts.setPitch(0.6f)
-            tts.setSpeechRate(0.85f)
-            val voices = tts.voices.orEmpty()
-            val deepMaleVoice = voices.firstOrNull { v ->
-                !v.isNetworkConnectionRequired &&
-                    v.locale.language == "en" &&
-                    (v.name.contains("male", ignoreCase = true) ||
-                        v.name.contains("en-us-x-iol", ignoreCase = true) ||
-                        v.name.contains("en-us-x-iom", ignoreCase = true) ||
-                        v.name.contains("en-gb-x-rjs", ignoreCase = true) ||
-                        v.name.contains("-m-", ignoreCase = true))
+            val langResult = tts.setLanguage(targetLocale)
+            val effectiveLocale = if (
+                langResult == TextToSpeech.LANG_MISSING_DATA ||
+                langResult == TextToSpeech.LANG_NOT_SUPPORTED
+            ) {
+                tts.setLanguage(Locale.US)
+                Locale.US
+            } else {
+                targetLocale
             }
-            if (deepMaleVoice != null) {
-                tts.voice = deepMaleVoice
+
+            tts.setPitch(FALLBACK_TTS_PITCH)
+            tts.setSpeechRate(FALLBACK_TTS_RATE)
+
+            val voices = tts.voices.orEmpty()
+            val matchingVoices = voices.filter { v ->
+                v.locale.language.equals(effectiveLocale.language, ignoreCase = true)
+            }
+            val preferredMale = matchingVoices.firstOrNull { v ->
+                !v.isNetworkConnectionRequired && (
+                    v.name.contains("male", ignoreCase = true) ||
+                        v.name.contains("iol", ignoreCase = true) ||
+                        v.name.contains("iom", ignoreCase = true) ||
+                        v.name.contains("hid", ignoreCase = true) ||
+                        v.name.contains("rjs", ignoreCase = true) ||
+                        v.name.contains("-m-", ignoreCase = true)
+                    )
+            } ?: matchingVoices.firstOrNull { !it.isNetworkConnectionRequired }
+                ?: matchingVoices.firstOrNull()
+
+            if (preferredMale != null) {
+                tts.voice = preferredMale
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not configure deep TTS voice", e)
+            Log.w(TAG, "Could not configure TTS voice for $targetLocale", e)
         }
     }
 
     fun speakReply(text: String, config: GeminiApiConfig) {
         val cleanText = sanitizeForSpeech(text)
-        if (cleanText.isEmpty()) return
+        if (cleanText.isEmpty()) {
+            onFallbackUtteranceFinished()
+            return
+        }
 
         stop()
         audioPipeline.prepareOutputPipeline(AudioPipelineManager.DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
 
         val voiceName = config.voiceName.ifBlank { GeminiApiConfig.DEFAULT_VOICE_NAME }
+        val useCustomKey = config.mode == GeminiApiMode.CUSTOM_GEMINI_API_KEY && config.hasValidCustomKey
+
+        // If Firebase TTS already proved unavailable in this session, speak immediately with ZERO delay!
+        if (!useCustomKey && firebaseTtsCircuitOpen.get()) {
+            speakViaAndroidTtsFallback(cleanText)
+            return
+        }
+
         activeSpeakJob = scope.launch {
             try {
-                val result = withTimeout(GEMINI_TTS_TIMEOUT_MS) {
+                val timeoutMs = if (useCustomKey) DIRECT_TTS_TIMEOUT_MS else FIREBASE_TTS_TIMEOUT_MS
+                val result = withTimeout(timeoutMs) {
                     synthesizeViaGeminiTts(cleanText, config, voiceName)
                 }
                 val (pcmBytes, pcmMime) = extractPcm16IfWav(result.audioBytes, result.mimeType)
@@ -160,7 +209,7 @@ class YuhabaVoiceEngine(
                     onVoiceSourceChanged("Gemini TTS (${result.modelUsed} • $voiceName)")
                     onLog(
                         "Yuhaba Gemini TTS",
-                        "Synthesized ${pcmBytes.size}B via ${result.modelUsed} ($voiceName) -> real-time lip-sync analyzer",
+                        "Synthesized ${pcmBytes.size / 1024}KB via ${result.modelUsed} ($voiceName)",
                         LogSeverity.AUDIO
                     )
                     audioPipeline.enqueueAudioChunk(pcmBytes, pcmMime)
@@ -170,10 +219,18 @@ class YuhabaVoiceEngine(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Gemini TTS failed/timed out (${e.localizedMessage}); falling back to deep Android TTS", e)
+                val msg = e.localizedMessage.orEmpty().lowercase()
+                if (!useCustomKey && (
+                        "404" in msg || "400" in msg || "not found" in msg ||
+                            "unsupported" in msg || "no audio" in msg || "403" in msg
+                        )
+                ) {
+                    firebaseTtsCircuitOpen.set(true)
+                }
+                Log.w(TAG, "Gemini TTS fast-fallback (${e.localizedMessage}) -> Android deep TTS")
                 onLog(
-                    "Yuhaba TTS Fallback",
-                    "Gemini TTS unavailable -> Android deep TTS (pitch=0.6, rate=0.85)",
+                    "Instant Voice Fallback",
+                    "Speaking immediately via deep device voice (pitch=$FALLBACK_TTS_PITCH, rate=$FALLBACK_TTS_RATE)",
                     LogSeverity.AUDIO
                 )
                 speakViaAndroidTtsFallback(cleanText)
@@ -196,51 +253,42 @@ class YuhabaVoiceEngine(
         }
 
         val prompt = "$YUHABA_STYLE_DIRECTION\n\n$text"
-        val candidateTtsModels = listOf(
-            GeminiApiConfig.DEFAULT_TTS_MODEL,
-            GeminiApiConfig.FIREBASE_TTS_MODEL
-        ).distinct()
-
-        var lastError: Exception? = null
-        for (modelName in candidateTtsModels) {
-            try {
-                val ttsModel = Firebase.ai.generativeModel(
-                    modelName = modelName,
-                    generationConfig = generationConfig {
-                        responseModalities = listOf(ResponseModality.AUDIO)
-                    }
+        val modelName = GeminiApiConfig.FIREBASE_TTS_MODEL
+        val ttsModel = Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.AUDIO)
+            }
+        )
+        val response = ttsModel.generateContent(prompt)
+        val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
+        for (part in parts) {
+            if (part is InlineDataPart && part.mimeType.startsWith("audio/", ignoreCase = true) && part.inlineData.isNotEmpty()) {
+                return SynthesizedAudioResult(
+                    audioBytes = part.inlineData,
+                    mimeType = part.mimeType,
+                    modelUsed = modelName
                 )
-                val response = ttsModel.generateContent(prompt)
-                val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
-                for (part in parts) {
-                    if (part is InlineDataPart && part.mimeType.startsWith("audio/", ignoreCase = true) && part.inlineData.isNotEmpty()) {
-                        return SynthesizedAudioResult(
-                            audioBytes = part.inlineData,
-                            mimeType = part.mimeType,
-                            modelUsed = modelName
-                        )
-                    }
-                }
-                lastError = IllegalStateException("Firebase TTS $modelName returned no audio part.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
             }
         }
-        throw (lastError ?: IllegalStateException("Firebase Gemini TTS failed."))
+        throw IllegalStateException("Firebase TTS $modelName returned no audio part.")
     }
 
     private fun speakViaAndroidTtsFallback(text: String) {
         val tts = androidTts
         if (tts == null || !ttsReady.get()) {
-            onVoiceSourceChanged("Fallback TTS unavailable")
+            onVoiceSourceChanged("Device TTS unavailable")
+            onFallbackUtteranceFinished()
             return
         }
 
-        onVoiceSourceChanged("Device Deep Voice (pitch 0.6 • rate 0.85)")
-        tts.setPitch(0.6f)
-        tts.setSpeechRate(0.85f)
+        val isHindi = containsDevanagari(text)
+        val targetLocale = if (isHindi) Locale("hi", "IN") else Locale.US
+        configureVoiceForLocale(targetLocale)
+
+        val langBadge = if (isHindi) "Hindi" else "English"
+        onVoiceSourceChanged("Deep Voice ($langBadge • ${FALLBACK_TTS_RATE}x)")
+
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
@@ -248,6 +296,7 @@ class YuhabaVoiceEngine(
         val status = tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
         if (status != TextToSpeech.SUCCESS) {
             stopFallbackAmplitudeWave()
+            onFallbackUtteranceFinished()
         }
     }
 
@@ -256,13 +305,13 @@ class YuhabaVoiceEngine(
         fallbackAmplitudeJob = scope.launch {
             var phase = 0.0
             while (isActive && _isFallbackSpeaking.value) {
-                val baseSyllable = (0.35 + 0.30 * abs(sin(phase * 1.9)) + 0.20 * abs(sin(phase * 4.3))).toFloat()
+                val baseSyllable = (0.36 + 0.30 * abs(sin(phase * 2.1)) + 0.20 * abs(sin(phase * 4.5))).toFloat()
                 val boost = wordPulseBoost
-                wordPulseBoost = (wordPulseBoost * 0.72f).coerceAtLeast(0f)
-                val target = (baseSyllable * 0.75f + boost * 0.45f).coerceIn(0.12f, 0.96f)
+                wordPulseBoost = (wordPulseBoost * 0.70f).coerceAtLeast(0f)
+                val target = (baseSyllable * 0.74f + boost * 0.44f).coerceIn(0.14f, 0.94f)
                 _fallbackSpeechLevel.value = (_fallbackSpeechLevel.value * 0.35f + target * 0.65f).coerceIn(0f, 1f)
-                phase += 0.16
-                delay(32L)
+                phase += 0.20
+                delay(36L)
             }
             _fallbackSpeechLevel.value = 0f
         }
@@ -301,7 +350,7 @@ class YuhabaVoiceEngine(
             .replace(Regex("[*_`#~]+"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
-            .take(550)
+            .take(500)
     }
 
     private fun extractPcm16IfWav(bytes: ByteArray, mimeType: String): Pair<ByteArray, String> {

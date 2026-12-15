@@ -65,5 +65,10 @@
     <string name="action_test_animation">Test Animation</string>
     <string name="action_testing_animation">Testing (3s)…</string>
     <string name="cd_dismiss_error">Dismiss error banner</string>
-    <string name="chat_thinking">Yhwach is contemplating…</string>
+    <string name="chat_thinking">Yhwach is responding…</string>
+    <string name="state_thinking">Yhwach is thinking…</string>
+    <string name="state_hearing_speech">Hearing your voice…</string>
+    <string name="action_send_voice_now">Send Now</string>
+    <string name="voice_mode_smart">Fast Smart Voice</string>
+    <string name="voice_mode_live">Gemini Live Stream</string>
 </resources>
